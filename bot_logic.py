@@ -658,11 +658,22 @@ class TelegramBotHandler:
 
         if text.startswith("/start") or text == "Back to Menu":
             self._user_state.pop(user_id, None)
+            display_user = f"@{username}" if username else full_name
+            welcome_line = f"👋 Welcome, {display_user}!"
+            pad = max(1, (24 - len(welcome_line)) // 2)
+            centered_line = (" " * pad) + f"👋 <b>Welcome, {html.escape(display_user)}!</b>"
             await self.send_message(
                 chat_id,
                 (
-                    f"👋 <b>Welcome, {html.escape(full_name)}!</b>\n\n"
-                    "Select an option from the menu below:"
+                    "╔══════════════════════╗\n"
+                    f"{centered_line}\n"
+                    "╚══════════════════════╝\n"
+                    "━━━━━━━━━━━━━━━━━━━━\n"
+                    "🚀 <b>Welcome to MK Prime Number Bot</b>\n"
+                    "⚡ Super Fast OTP Delivery\n"
+                    "🔒 100% Secure & Trusted Service\n"
+                    "🌍 24/7 Support Available\n"
+                    "━━━━━━━━━━━━━━━━━━━━"
                 ),
                 reply_markup=user_menu_keyboard(is_admin=is_admin),
             )
