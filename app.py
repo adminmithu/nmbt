@@ -226,7 +226,7 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
                     }
 
                 if last_api_error is not None and bot.admin_ids:
-                    await bot._notify_admins("✅ <b>MK Network API is back online!</b>")
+                    await bot._notify_admins("✅ <b>Prime API is back online!</b>")
                     last_api_error = None
 
                 if prev_ranges is not None and bot.admin_ids:
@@ -270,7 +270,7 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
                     if blocks:
                         msg = (
                             "╔══════════════════════╗\n"
-                            "  🔔 <b>MK NETWORK UPDATE</b>\n"
+                            "  🔔 <b>PRIME NETWORK UPDATE</b>\n"
                             "╚══════════════════════╝\n\n"
                             + "\n".join(blocks)
                         )
@@ -283,7 +283,7 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
                     last_api_error = exc.status_code
                     if bot.admin_ids:
                         await bot._notify_admins(
-                            f"⚠️ <b>MK API Alert ({exc.status_code})</b>\n"
+                            f"⚠️ <b>Prime API Alert ({exc.status_code})</b>\n"
                             f"<code>{exc.message}</code>"
                         )
             except Exception as exc:
@@ -296,11 +296,13 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
 
 
 async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
-    """Forward new MK /radar live OTP feed items to TELEGRAM_LOG_CHAT_ID every 10s."""
+    """Forward new MK /radar live OTP feed items to TELEGRAM_LOG_CHAT_ID every 10s (with anti-spam cooldown)."""
     from collections import OrderedDict
     import hashlib
+    import time
 
     seen_radar: OrderedDict[str, None] = OrderedDict()
+    last_sent_combo: dict[tuple[str, str], float] = {}
     seeded = False
     thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
 
@@ -316,9 +318,10 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                 new_items: list[dict[str, Any]] = []
 
                 for it in items:
-                    raw_id = str(it.get("id") or it.get("sms_id") or "")
+                    raw_id = str(it.get("id") or it.get("sms_id") or "").strip()
                     if not raw_id:
-                        sig = f"{it.get('range')}|{it.get('service')}|{it.get('message') or it.get('full_sms')}|{it.get('created_at') or it.get('time')}"
+                        ts_val = it.get("received_at") or it.get("created_at") or it.get("timestamp") or ""
+                        sig = f"{it.get('range')}|{it.get('sender') or it.get('service')}|{it.get('message') or it.get('full_sms')}|{ts_val}"
                         raw_id = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:24]
 
                     if raw_id in seen_radar:
@@ -331,9 +334,18 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                 if not seeded:
                     seeded = True
                 else:
+                    now_mono = time.monotonic()
                     for it in reversed(new_items):
-                        text, rng = format_radar_feed_message(it)
-                        markup = radar_group_inline_keyboard(rng, bot.bot_username)
+                        svc = str(it.get("sender") or it.get("source") or it.get("service") or "SMS").strip()
+                        rng = str(it.get("range") or it.get("range_code") or "-").strip()
+                        combo = (rng.lower(), svc.lower())
+                        # Avoid spamming identical-looking (range, service) cards within 60s
+                        if now_mono - last_sent_combo.get(combo, 0.0) < 60.0:
+                            continue
+                        last_sent_combo[combo] = now_mono
+
+                        text, rng_code = format_radar_feed_message(it)
+                        markup = radar_group_inline_keyboard(rng_code, bot.bot_username)
                         await bot.send_message(
                             TELEGRAM_LOG_CHAT_ID,
                             text,

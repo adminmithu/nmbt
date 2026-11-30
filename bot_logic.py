@@ -21,6 +21,7 @@ from mk_catalog import (
     find_country_by_label,
     flag_for_number,
     format_country_with_flag,
+    get_all_services,
     get_countries_for_service,
 )
 from mk_client import MKNetworkClient, MKNetworkError
@@ -82,11 +83,14 @@ def user_menu_keyboard(is_admin: bool = False) -> dict[str, Any]:
     }
 
 
-def service_select_keyboard(hidden_services: set[str] | None = None) -> dict[str, Any]:
+def service_select_keyboard(
+    hidden_services: set[str] | None = None,
+    dynamic_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     hidden = hidden_services or set()
     rows: list[list[dict[str, str]]] = []
     row: list[dict[str, str]] = []
-    for svc in SERVICE_CHOICES:
+    for svc in get_all_services(dynamic_rows):
         if svc in hidden:
             continue
         style = "success" if svc == "All Platforms" else "primary"
@@ -274,7 +278,7 @@ def admin_panel_keyboard(
             [{"text": "Top Users", "style": "primary"}, {"text": "All User IDs", "style": "primary"}],
             [{"text": "Send Message", "style": "success"}, {"text": "Logs", "style": "primary"}],
             [{"text": "Access List", "style": "primary"}, {"text": "Recent SMS", "style": "primary"}],
-            [{"text": "Live Traffic", "style": "primary"}, {"text": "MK Whoami", "style": "primary"}],
+            [{"text": "Live Traffic", "style": "primary"}, {"text": "Prime Whoami", "style": "primary"}],
             [{"text": "Active Orders", "style": "primary"}, {"text": "User Lookup", "style": "primary"}],
             [{"text": "Set Limit", "style": "success"}, {"text": "Broadcast", "style": "success"}],
             [{"text": "Ban / Unban", "style": "danger"}, {"text": "Hide / Show", "style": "primary"}],
@@ -675,7 +679,7 @@ class TelegramBotHandler:
                 await self.send_message(
                     chat_id,
                     "📱 <b>Select a Service:</b>",
-                    reply_markup=service_select_keyboard(self.db.get_hidden_services()),
+                    reply_markup=service_select_keyboard(self.db.get_hidden_services(), self.db.get_dynamic_ranges()),
                 )
                 return
             await self.send_message(
@@ -698,7 +702,7 @@ class TelegramBotHandler:
                     f"{centered_line}\n"
                     "╚══════════════════════╝\n"
                     "━━━━━━━━━━━━━━━━━━━━\n"
-                    "🚀 <b>Welcome to MK Prime Number Bot</b>\n"
+                    "🚀 <b>Welcome to Prime Number Bot</b>\n"
                     "⚡ Super Fast OTP Delivery\n"
                     "🔒 100% Secure & Trusted Service\n"
                     "🌍 24/7 Support Available\n"
@@ -835,7 +839,8 @@ class TelegramBotHandler:
             return
 
         if state == "admin_hide_pick_service" and is_admin:
-            if text in _PICK_SERVICES:
+            dyn_rows = self.db.get_dynamic_ranges()
+            if text in get_all_services(dyn_rows):
                 self._admin_hide_service[user_id] = text
                 self._user_state[user_id] = "admin_hide_toggle_country"
                 hidden_ranges = self.db.get_hidden_ranges()
@@ -904,9 +909,9 @@ class TelegramBotHandler:
 
         if state == "choosing_service":
             hidden_services = self.db.get_hidden_services()
-            if text in _PICK_SERVICES and text not in hidden_services:
+            dyn_rows = self.db.get_dynamic_ranges()
+            if text in get_all_services(dyn_rows) and text not in hidden_services:
                 hidden_ranges = self.db.get_hidden_ranges()
-                dyn_rows = self.db.get_dynamic_ranges()
                 visible = [
                     c for c in get_countries_for_service(text, dynamic_rows=dyn_rows)
                     if c.range_code not in hidden_ranges
@@ -915,7 +920,7 @@ class TelegramBotHandler:
                     await self.send_message(
                         chat_id,
                         f"⚠️ No countries are currently available for <b>{html.escape(text)}</b>.",
-                        reply_markup=service_select_keyboard(hidden_services),
+                        reply_markup=service_select_keyboard(hidden_services, dyn_rows),
                     )
                     return
                 self._user_service[user_id] = text
@@ -964,11 +969,12 @@ class TelegramBotHandler:
         # User Menu actions
         if text in ("Get Number", "/number"):
             hidden_services = self.db.get_hidden_services()
+            dyn_rows = self.db.get_dynamic_ranges()
             self._user_state[user_id] = "choosing_service"
             await self.send_message(
                 chat_id,
                 "📱 <b>Select a Service:</b>\nChoose which service you want to receive OTP for:",
-                reply_markup=service_select_keyboard(hidden_services),
+                reply_markup=service_select_keyboard(hidden_services, dyn_rows),
             )
             return
 
@@ -1161,7 +1167,7 @@ class TelegramBotHandler:
             await self.send_message(
                 chat_id,
                 "👁 <b>Hide / Show Countries & Services</b>\nSelect a service to manage:",
-                reply_markup=service_select_keyboard(None),
+                reply_markup=service_select_keyboard(None, self.db.get_dynamic_ranges()),
             )
             return
 
@@ -1178,7 +1184,7 @@ class TelegramBotHandler:
         if text == "Backup DB" and is_admin:
             stats = self.db.get_stats()
             caption = (
-                f"💾 MK Bot DB Backup | Users: {stats['total_users']} | SMS: {stats['total_messages']}"
+                f"💾 Prime Bot DB Backup | Users: {stats['total_users']} | SMS: {stats['total_messages']}"
             )
             ok = await self.send_document(chat_id, self.db.db_path, caption=caption)
             if not ok:
@@ -1193,7 +1199,7 @@ class TelegramBotHandler:
             await self.send_full_report(reason="Manual Report", target_chat_ids=[int(chat_id)])
             return
 
-        if text == "MK Whoami" and is_admin:
+        if text in ("Prime Whoami", "MK Whoami") and is_admin:
             await self._handle_mk_whoami(chat_id)
             return
 
@@ -1665,9 +1671,9 @@ class TelegramBotHandler:
                 radar_data = await self.mk.radar(q=service_filter, limit=200, charts=True)
                 items = self._extract_items(radar_data)
                 header_label = (
-                    f"📡 MK RADAR — {html.escape(service_filter.upper())}"
+                    f"📡 Prime RADAR — {html.escape(service_filter.upper())}"
                     if service_filter
-                    else "📡 MK LIVE RADAR"
+                    else "📡 Prime RADAR"
                 )
                 header_box = (
                     "╔══════════════════════╗\n"
@@ -1691,12 +1697,10 @@ class TelegramBotHandler:
                     grouped[(country_disp, rng)] = grouped.get((country_disp, rng), 0) + 1
                     if len(samples) < 5:
                         src = str(it.get("sender") or it.get("source") or it.get("service") or "SMS")
-                        num = str(it.get("number") or it.get("masked_number") or "-")
-                        otp = str(it.get("otp_code") or it.get("otp") or "-")
+                        num = str(it.get("number") or it.get("masked_number") or rng)
                         s_flag, _ = format_country_with_flag(country, num)
                         samples.append(
-                            f"• <b>{html.escape(src)}</b> | {s_flag} <code>{html.escape(num)}</code> | "
-                            f"OTP: <code>{html.escape(otp)}</code>"
+                            f"• <b>{html.escape(src)}</b> | {s_flag} <code>{html.escape(num)}</code> | ✅ Live"
                         )
 
                 top_groups = sorted(grouped.items(), key=lambda x: x[1], reverse=True)[:10]
@@ -1715,7 +1719,7 @@ class TelegramBotHandler:
                 lines.append("<i>⚡ Live Radar: auto-updates every 3s</i>")
                 return "\n".join(lines)
             except MKNetworkError as exc:
-                return f"⚠️ Could not load MK Radar: <code>{html.escape(exc.message)}</code>"
+                return f"⚠️ Could not load Prime Radar: <code>{html.escape(exc.message)}</code>"
 
         return self._render_live_traffic_text(service_filter=service_filter)
 
@@ -1905,7 +1909,7 @@ class TelegramBotHandler:
             who = await self.mk.whoami()
             lines = [
                 "╔══════════════════════╗",
-                "  🔑 <b>MK NETWORK WHOAMI</b>",
+                "  🔑 <b>PRIME NETWORK WHOAMI</b>",
                 "╚══════════════════════╝",
                 "",
             ]
@@ -2218,7 +2222,7 @@ class TelegramBotHandler:
 
         header = (
             "╔══════════════════════╗\n"
-            "  🌐 <b>MK ACCESS LIST</b>\n"
+            "  🌐 <b>PRIME ACCESS LIST</b>\n"
             "╚══════════════════════╝"
         )
         if not items:
