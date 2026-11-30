@@ -149,13 +149,15 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                         status = str(item.get("status") or "pending")
                         if status in ("expired", "not_found"):
                             db.update_mk_request_status(req_id, status)
-                            if status == "expired" and req_info["status"] != "expired":
+                            card_msg_id = int(req_info.get("card_message_id") or 0)
+                            if status == "expired" and req_info["status"] != "expired" and card_msg_id > 0:
                                 num_disp = f"+{req_info['number']}"
                                 exp_flag, _ = format_country_with_flag(req_info.get("country", ""), req_info["number"])
                                 deliver_tasks.append(
                                     asyncio.create_task(
-                                        bot.send_message(
+                                        bot.edit_message_text(
                                             req_info["user_id"],
+                                            card_msg_id,
                                             "Number Expired (15 min)",
                                             reply_markup={
                                                 "inline_keyboard": [
@@ -335,13 +337,15 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                     seeded = True
                 else:
                     now_mono = time.monotonic()
+                    sent_this_tick: set[tuple[str, str]] = set()
                     for it in reversed(new_items):
                         svc = str(it.get("sender") or it.get("source") or it.get("service") or "SMS").strip()
                         rng = str(it.get("range") or it.get("range_code") or "-").strip()
                         combo = (rng.lower(), svc.lower())
-                        # Avoid spamming identical-looking (range, service) cards within 60s
-                        if now_mono - last_sent_combo.get(combo, 0.0) < 60.0:
+                        # Forward at most 1 card per (range, service) every 5s tick
+                        if combo in sent_this_tick or (now_mono - last_sent_combo.get(combo, 0.0) < 5.0):
                             continue
+                        sent_this_tick.add(combo)
                         last_sent_combo[combo] = now_mono
 
                         text, rng_code = format_radar_feed_message(it)
@@ -352,7 +356,7 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                             reply_markup=markup,
                             message_thread_id=thread_id,
                         )
-                        await asyncio.sleep(0.4)
+                        await asyncio.sleep(0.3)
 
             except MKNetworkError as exc:
                 if exc.status_code == 429:
@@ -361,7 +365,7 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                 logger.warning("MK radar forward error: %s", exc)
 
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=10)
+            await asyncio.wait_for(stop_event.wait(), timeout=5)
         except asyncio.TimeoutError:
             pass
 

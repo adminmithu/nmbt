@@ -1577,19 +1577,9 @@ class TelegramBotHandler:
             full_num = str(res.get("full_number") or res.get("number") or "").lstrip("+")
             country = str(res.get("country") or target_range)
             expires_at = str(res.get("expires_at") or "")
-            if req_id and full_num:
-                self.db.save_mk_request(
-                    request_id=req_id,
-                    user_id=user_id,
-                    number=full_num,
-                    country=country,
-                    range_code=target_range,
-                    service_name=svc,
-                    expires_at=expires_at,
-                )
 
-            self._user_cc_removed[user_id] = False
-            _, c_disp = format_country_with_flag(country)
+            cc_removed = self._user_cc_removed.get(user_id, False)
+            _, c_disp = format_country_with_flag(country, full_num)
             card_text = (
                 f"📱 <b>Service:</b> {html.escape(svc)}\n"
                 f"🌍 <b>Country:</b> {html.escape(c_disp)}\n"
@@ -1600,13 +1590,28 @@ class TelegramBotHandler:
             card_markup = number_card_inline_keyboard(
                 service_name=svc,
                 full_number=full_num,
-                cc_removed=False,
+                cc_removed=cc_removed,
                 otp_group_url=self.otp_group_url,
+                country=country,
             )
             if edit_message_id:
-                await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
+                sent_res = await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
+                card_msg_id = edit_message_id
             else:
-                await self.send_message(chat_id, card_text, reply_markup=card_markup)
+                sent_res = await self.send_message(chat_id, card_text, reply_markup=card_markup)
+                card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
+
+            if req_id and full_num:
+                self.db.save_mk_request(
+                    request_id=req_id,
+                    user_id=user_id,
+                    number=full_num,
+                    country=country,
+                    range_code=target_range,
+                    service_name=svc,
+                    expires_at=expires_at,
+                    card_message_id=card_msg_id,
+                )
             return
 
         # Fallback to local DB pool if MK_API_KEY is not set
@@ -1623,7 +1628,7 @@ class TelegramBotHandler:
             )
             return
 
-        self._user_cc_removed[user_id] = False
+        cc_removed = self._user_cc_removed.get(user_id, False)
         card_text = (
             f"📱 <b>Service:</b> {html.escape(svc)}\n"
             f"🌍 <b>Country:</b> {html.escape(assigned['range_name'])}\n"
@@ -1634,8 +1639,9 @@ class TelegramBotHandler:
         card_markup = number_card_inline_keyboard(
             service_name=svc,
             full_number=assigned["number"],
-            cc_removed=False,
+            cc_removed=cc_removed,
             otp_group_url=self.otp_group_url,
+            country=assigned["range_name"],
         )
         if edit_message_id:
             await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)

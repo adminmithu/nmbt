@@ -75,6 +75,7 @@ class BotDatabase:
                     service_name TEXT NOT NULL DEFAULT 'Any Service',
                     status TEXT NOT NULL DEFAULT 'pending',
                     expires_at TEXT,
+                    card_message_id INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL
                 );
 
@@ -150,6 +151,9 @@ class BotDatabase:
             },
             "messages": {
                 "range_name": "TEXT NOT NULL DEFAULT 'Unknown'",
+            },
+            "mk_requests": {
+                "card_message_id": "INTEGER NOT NULL DEFAULT 0",
             },
         }
         for table, cols in migrations.items():
@@ -713,21 +717,24 @@ class BotDatabase:
         range_code: str,
         service_name: str,
         expires_at: str = "",
+        card_message_id: int = 0,
     ) -> None:
         clean_num = number.strip().lstrip("+")
         now = int(time.time())
         with self._connect() as conn:
-            # Mark any previous pending request by this user as superseded? Keep it active up to 15 min,
-            # or keep all active so they still get OTPs for 15 min.
             conn.execute(
                 """
-                INSERT INTO mk_requests (request_id, user_id, number, country, range_code, service_name, status, expires_at, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                INSERT INTO mk_requests (request_id, user_id, number, country, range_code, service_name, status, expires_at, card_message_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
                 ON CONFLICT(request_id) DO UPDATE SET
                     status = 'pending',
-                    expires_at = excluded.expires_at
+                    expires_at = excluded.expires_at,
+                    card_message_id = CASE
+                        WHEN excluded.card_message_id > 0 THEN excluded.card_message_id
+                        ELSE mk_requests.card_message_id
+                    END
                 """,
-                (request_id, user_id, clean_num, country or "Unknown", range_code, service_name, expires_at, now),
+                (request_id, user_id, clean_num, country or "Unknown", range_code, service_name, expires_at, card_message_id, now),
             )
             conn.execute(
                 """
@@ -747,7 +754,7 @@ class BotDatabase:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT request_id, user_id, number, country, range_code, service_name, status, created_at
+                SELECT request_id, user_id, number, country, range_code, service_name, status, card_message_id, created_at
                 FROM mk_requests
                 WHERE status NOT IN ('expired', 'not_found')
                   AND created_at >= ?
