@@ -215,6 +215,17 @@ def user_otp_inline_keyboard(otp: str | None) -> dict[str, Any] | None:
     return {"inline_keyboard": [[{"text": otp, "copy_text": {"text": otp}, "style": "success"}]]}
 
 
+def radar_group_inline_keyboard(range_code: str, bot_username: str) -> dict[str, Any] | None:
+    row: list[dict[str, Any]] = []
+    if range_code and range_code != "-":
+        row.append({"text": range_code, "copy_text": {"text": range_code}, "style": "success"})
+    if bot_username:
+        row.append({"text": "📞 Get Number", "url": f"https://t.me/{bot_username}?start=menu", "style": "primary"})
+    if not row:
+        return None
+    return {"inline_keyboard": [row]}
+
+
 def live_traffic_keyboard() -> dict[str, Any]:
     return {
         "keyboard": [
@@ -240,6 +251,7 @@ def live_traffic_keyboard() -> dict[str, Any]:
 def admin_panel_keyboard(
     maintenance_on: bool = False,
     otp_group_on: bool = True,
+    radar_feed_on: bool = True,
 ) -> dict[str, Any]:
     maint_btn = (
         {"text": "Maintenance: ON", "style": "danger"}
@@ -250,6 +262,11 @@ def admin_panel_keyboard(
         {"text": "OTP Group: ON", "style": "success"}
         if otp_group_on
         else {"text": "OTP Group: OFF", "style": "danger"}
+    )
+    radar_btn = (
+        {"text": "Radar Feed: ON", "style": "success"}
+        if radar_feed_on
+        else {"text": "Radar Feed: OFF", "style": "danger"}
     )
     return {
         "keyboard": [
@@ -264,8 +281,8 @@ def admin_panel_keyboard(
             [{"text": "Delete Range", "style": "danger"}, {"text": "Backup DB", "style": "primary"}],
             [{"text": "Full Report", "style": "primary"}, {"text": "Reset Used", "style": "danger"}],
             [{"text": "Clear Available", "style": "danger"}, group_btn],
-            [maint_btn, {"text": "Restart Bot", "style": "danger"}],
-            [{"text": "Back to Menu", "style": "danger"}],
+            [radar_btn, maint_btn],
+            [{"text": "Restart Bot", "style": "danger"}, {"text": "Back to Menu", "style": "danger"}],
         ],
         "resize_keyboard": True,
     }
@@ -494,6 +511,11 @@ class TelegramBotHandler:
 
         # Ensure no stale webhook blocks getUpdates polling (prevents 409 Conflict)
         await self.tg_call("deleteWebhook", {"drop_pending_updates": False})
+        # Show only /start in Telegram's bot command menu
+        await self.tg_call(
+            "setMyCommands",
+            {"commands": [{"command": "start", "description": "Start"}]},
+        )
 
         logger.info("Starting Telegram bot polling loop...")
         offset = 0
@@ -536,8 +558,15 @@ class TelegramBotHandler:
     def _is_otp_group_enabled(self) -> bool:
         return self.db.get_setting("otp_group_enabled", "on") != "off"
 
+    def _is_radar_feed_enabled(self) -> bool:
+        return self.db.get_setting("radar_group_enabled", "on") != "off"
+
     def _admin_kb(self) -> dict[str, Any]:
-        return admin_panel_keyboard(self._is_maintenance(), self._is_otp_group_enabled())
+        return admin_panel_keyboard(
+            self._is_maintenance(),
+            self._is_otp_group_enabled(),
+            self._is_radar_feed_enabled(),
+        )
 
     async def _notify_admins(self, text: str) -> list[tuple[int, int]]:
         sent_refs: list[tuple[int, int]] = []
@@ -1208,6 +1237,16 @@ class TelegramBotHandler:
             )
             return
 
+        if text in ("Radar Feed: ON", "Radar Feed: OFF") and is_admin:
+            new_val = "off" if self._is_radar_feed_enabled() else "on"
+            self.db.set_setting("radar_group_enabled", new_val)
+            await self.send_message(
+                chat_id,
+                f"📡 Live Radar Feed to OTP Group is now <b>{new_val.upper()}</b>.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
         if text == "Restart Bot" and is_admin:
             await self.send_message(
                 chat_id,
@@ -1702,6 +1741,8 @@ class TelegramBotHandler:
             elif res and res.get("error_code") == 429:
                 retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
                 await asyncio.sleep(retry_after)
+            elif res and res.get("error_code") == 400 and "not modified" not in str(res.get("description", "")).lower():
+                break
 
     async def _send_live_traffic(
         self,
@@ -1797,6 +1838,8 @@ class TelegramBotHandler:
             elif res and res.get("error_code") == 429:
                 retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
                 await asyncio.sleep(retry_after)
+            elif res and res.get("error_code") == 400 and "not modified" not in str(res.get("description", "")).lower():
+                break
 
     async def _send_profile(
         self,
@@ -2109,6 +2152,8 @@ class TelegramBotHandler:
             elif res and res.get("error_code") == 429:
                 retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
                 await asyncio.sleep(retry_after)
+            elif res and res.get("error_code") == 400 and "not modified" not in str(res.get("description", "")).lower():
+                break
 
     async def _send_logs(self, chat_id: int, user_id: int) -> None:
         self._stop_traffic_task(user_id)
@@ -2227,6 +2272,8 @@ class TelegramBotHandler:
             elif res and res.get("error_code") == 429:
                 retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
                 await asyncio.sleep(retry_after)
+            elif res and res.get("error_code") == 400 and "not modified" not in str(res.get("description", "")).lower():
+                break
 
     async def _send_mk_access_list(self, chat_id: int, user_id: int) -> None:
         self._stop_traffic_task(user_id)

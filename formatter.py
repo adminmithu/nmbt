@@ -79,3 +79,29 @@ def format_user_otp_message(payload: dict[str, Any]) -> tuple[str, str | None]:
     if otp:
         return f"📱 {flag} <code>{_esc(num_display)}</code>", otp
     return f"📱 {flag} <code>{_esc(num_display)}</code>\n<pre>{_esc(raw_msg)}</pre>", None
+
+
+def format_radar_feed_message(item: dict[str, Any]) -> tuple[str, str]:
+    """Format a live /radar item using the exact OTP Group card layout (real masked data)."""
+    service = str(item.get("sender") or item.get("source") or item.get("service") or "SMS").strip()
+    country = str(item.get("country") or "Unknown").strip()
+    rng = str(item.get("range") or item.get("range_code") or item.get("range_name") or "-").strip()
+    sms_text = str(item.get("message") or item.get("full_sms") or item.get("sms") or "-").strip()
+    num = str(item.get("number") or item.get("masked_number") or rng).strip()
+
+    masked_num = mask_phone_number(num) if any(ch.isdigit() for ch in num) else num
+    flag, country_disp = format_country_with_flag(country, num or rng)
+
+    text = "\n".join([
+        "╔══════════════════════╗",
+        f"  📩 <b>{_esc(service)} OTP RECEIVED</b>",
+        "╚══════════════════════╝",
+        "",
+        f"📞 {flag} <code>{_esc(masked_num)}</code>",
+        "💬 <b>Language:</b> #EN",
+        f"🌍 <b>Country:</b> {_esc(country_disp)}",
+        "🔐 <b>OTP:</b> ✅ <i>Code Received (Live)</i>",
+        "",
+        "──────────────────────",
+    ])
+    return text, rng

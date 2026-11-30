@@ -12,9 +12,19 @@ import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI
 
-from bot_logic import TelegramBotHandler, otp_group_inline_keyboard, user_otp_inline_keyboard
+from bot_logic import (
+    TelegramBotHandler,
+    otp_group_inline_keyboard,
+    radar_group_inline_keyboard,
+    user_otp_inline_keyboard,
+)
 from db import BotDatabase
-from formatter import extract_otp, format_otp_group_message, format_user_otp_message
+from formatter import (
+    extract_otp,
+    format_otp_group_message,
+    format_radar_feed_message,
+    format_user_otp_message,
+)
 from mk_catalog import format_country_with_flag
 from mk_client import MKNetworkError
 
@@ -285,6 +295,65 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
             pass
 
 
+async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
+    """Forward new MK /radar live OTP feed items to TELEGRAM_LOG_CHAT_ID every 10s."""
+    from collections import OrderedDict
+    import hashlib
+
+    seen_radar: OrderedDict[str, None] = OrderedDict()
+    seeded = False
+    thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
+
+    while not stop_event.is_set():
+        if (
+            bot.mk.is_configured
+            and TELEGRAM_LOG_CHAT_ID
+            and db.get_setting("radar_group_enabled", "on") != "off"
+        ):
+            try:
+                radar_data = await bot.mk.radar(limit=20, charts=False)
+                items = bot._extract_items(radar_data)
+                new_items: list[dict[str, Any]] = []
+
+                for it in items:
+                    raw_id = str(it.get("id") or it.get("sms_id") or "")
+                    if not raw_id:
+                        sig = f"{it.get('range')}|{it.get('service')}|{it.get('message') or it.get('full_sms')}|{it.get('created_at') or it.get('time')}"
+                        raw_id = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:24]
+
+                    if raw_id in seen_radar:
+                        continue
+                    seen_radar[raw_id] = None
+                    while len(seen_radar) > 1000:
+                        seen_radar.popitem(last=False)
+                    new_items.append(it)
+
+                if not seeded:
+                    seeded = True
+                else:
+                    for it in reversed(new_items):
+                        text, rng = format_radar_feed_message(it)
+                        markup = radar_group_inline_keyboard(rng, bot.bot_username)
+                        await bot.send_message(
+                            TELEGRAM_LOG_CHAT_ID,
+                            text,
+                            reply_markup=markup,
+                            message_thread_id=thread_id,
+                        )
+                        await asyncio.sleep(0.4)
+
+            except MKNetworkError as exc:
+                if exc.status_code == 429:
+                    await asyncio.sleep(15)
+            except Exception as exc:
+                logger.warning("MK radar forward error: %s", exc)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=10)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if not TELEGRAM_BOT_TOKEN:
@@ -334,16 +403,17 @@ async def lifespan(app: FastAPI):
         cleanup_task = asyncio.create_task(_supervise("auto_cleanup", lambda: _auto_cleanup_loop(stop_event)))
         mk_poll_task = asyncio.create_task(_supervise("mk_status_poll", lambda: _mk_status_poll_loop(bot, stop_event)))
         mk_monitor_task = asyncio.create_task(_supervise("mk_monitor", lambda: _mk_monitor_loop(bot, stop_event)))
-        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task):
+        radar_task = asyncio.create_task(_supervise("mk_radar_forward", lambda: _mk_radar_forward_loop(bot, stop_event)))
+        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task):
             task.add_done_callback(_on_task_done)
 
         try:
             yield
         finally:
             stop_event.set()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task):
                 task.cancel()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task):
                 try:
                     await task
                 except asyncio.CancelledError:
@@ -362,12 +432,12 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="MK Network Telegram Bot", lifespan=lifespan)
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 async def root() -> dict[str, Any]:
     return {"ok": True, "service": "MK Network Telegram Bot"}
 
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health() -> dict[str, Any]:
     return {"ok": True, **db.get_stats()}
 
