@@ -591,6 +591,35 @@ class TelegramBotHandler:
             return
 
         chat_id = message["chat"]["id"]
+
+        # Auto-welcome new members joining the OTP Group
+        new_members = message.get("new_chat_members")
+        log_chat = os.getenv("TELEGRAM_LOG_CHAT_ID", "").strip()
+        if new_members and (str(chat_id) == log_chat or str(chat_id) == self.force_join_chat_id):
+            bot_uname = self.bot_username or "mkpronumberbot"
+            for m in new_members:
+                if m.get("is_bot"):
+                    continue
+                m_uname = m.get("username")
+                m_name = m.get("first_name") or "User"
+                disp = f"@{html.escape(m_uname)}" if m_uname else html.escape(m_name)
+                welcome_msg = (
+                    f"🎉 <b>Welcome {disp}!</b> You're now in <b>MK PRO OTP Group</b>.\n\n"
+                    f"🤖 <b>Bot:</b> @{html.escape(bot_uname)}\n"
+                    "⚡ Instant Numbers • Real-Time OTP • 24/7 Live\n\n"
+                    f"Tap @{html.escape(bot_uname)} &amp; hit /start to get your number! 🚀"
+                )
+                await self.send_message(
+                    chat_id,
+                    welcome_msg,
+                    reply_markup={
+                        "inline_keyboard": [[
+                            {"text": "🚀 Start Bot", "url": f"https://t.me/{bot_uname}?start=menu", "style": "primary"}
+                        ]]
+                    },
+                )
+            return
+
         user = message.get("from") or {}
         user_id = int(user.get("id", chat_id))
         full_name = " ".join(
