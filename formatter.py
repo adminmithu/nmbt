@@ -100,8 +100,7 @@ def format_radar_feed_message(item: dict[str, Any]) -> tuple[str, str]:
         f"📞 {flag} <code>{_esc(masked_num)}</code>",
         "💬 <b>Language:</b> #EN",
         f"🌍 <b>Country:</b> {_esc(country_disp)}",
-        "🔐 <b>OTP:</b> ✅ <i>Code Received (Live)</i>",
-        "",
+        f"📩 <b>SMS:</b>\n<pre>{_esc(sms_text)}</pre>",
         "──────────────────────",
     ])
     return text, rng
