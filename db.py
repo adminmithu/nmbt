@@ -1,0 +1,1058 @@
+"""SQLite storage for numbers, no-repeat tracking, live traffic, and users."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+
+class BotDatabase:
+    """Thread-safe SQLite wrapper for number pool, OTP routing, and live traffic."""
+
+    def __init__(self, db_path: str = "bot.db") -> None:
+        self.db_path = db_path
+        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS numbers (
+                    number TEXT PRIMARY KEY,
+                    range_name TEXT NOT NULL DEFAULT 'Unknown',
+                    status TEXT NOT NULL DEFAULT 'available',
+                    assigned_to INTEGER,
+                    assigned_at INTEGER,
+                    has_received_sms INTEGER NOT NULL DEFAULT 0,
+                    added_at INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    full_name TEXT,
+                    username TEXT,
+                    first_seen INTEGER NOT NULL,
+                    last_seen INTEGER NOT NULL,
+                    is_banned INTEGER NOT NULL DEFAULT 0,
+                    number_limit INTEGER NOT NULL DEFAULT 1
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_number_history (
+                    user_id INTEGER NOT NULL,
+                    number TEXT NOT NULL,
+                    PRIMARY KEY (user_id, number)
+                );
+
+                CREATE TABLE IF NOT EXISTS deliveries (
+                    delivery_id TEXT PRIMARY KEY,
+                    received_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS mk_requests (
+                    request_id INTEGER PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    number TEXT NOT NULL,
+                    country TEXT NOT NULL DEFAULT 'Unknown',
+                    range_code TEXT NOT NULL DEFAULT '',
+                    service_name TEXT NOT NULL DEFAULT 'Any Service',
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    expires_at TEXT,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS seen_sms_ids (
+                    sms_id TEXT PRIMARY KEY,
+                    seen_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS hidden_ranges (
+                    range_code TEXT PRIMARY KEY
+                );
+
+                CREATE TABLE IF NOT EXISTS hidden_services (
+                    service_name TEXT PRIMARY KEY
+                );
+
+                CREATE TABLE IF NOT EXISTS user_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    full_name TEXT,
+                    username TEXT,
+                    action TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS dynamic_ranges (
+                    range_code TEXT PRIMARY KEY,
+                    country TEXT NOT NULL,
+                    services TEXT NOT NULL DEFAULT 'All Platforms',
+                    health TEXT NOT NULL DEFAULT 'unknown',
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_user_logs_id
+                    ON user_logs (id DESC);
+
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    number TEXT NOT NULL,
+                    range_name TEXT NOT NULL DEFAULT 'Unknown',
+                    source TEXT,
+                    message TEXT,
+                    otp TEXT,
+                    received_at TEXT,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_numbers_status_range
+                    ON numbers (status, range_name);
+                CREATE INDEX IF NOT EXISTS idx_numbers_assigned
+                    ON numbers (assigned_to, status);
+                CREATE INDEX IF NOT EXISTS idx_messages_number
+                    ON messages (number, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_messages_source_range
+                    ON messages (source, range_name, created_at DESC);
+                """
+            )
+            self._migrate_columns(conn)
+
+    @staticmethod
+    def _migrate_columns(conn: sqlite3.Connection) -> None:
+        """Auto-add any missing columns to existing bot.db tables without losing data."""
+        migrations = {
+            "users": {
+                "is_banned": "INTEGER NOT NULL DEFAULT 0",
+                "number_limit": "INTEGER NOT NULL DEFAULT 1",
+            },
+            "numbers": {
+                "status": "TEXT NOT NULL DEFAULT 'available'",
+                "has_received_sms": "INTEGER NOT NULL DEFAULT 0",
+                "added_at": "INTEGER NOT NULL DEFAULT 0",
+            },
+            "messages": {
+                "range_name": "TEXT NOT NULL DEFAULT 'Unknown'",
+            },
+        }
+        for table, cols in migrations.items():
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            for col_name, col_def in cols.items():
+                if col_name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+    def upsert_user(self, user_id: int, full_name: str, username: str | None) -> bool:
+        """Insert or update user; return True if this is a brand-new user."""
+        now = int(time.time())
+        with self._connect() as conn:
+            existing = conn.execute("SELECT 1 FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            conn.execute(
+                """
+                INSERT INTO users (user_id, full_name, username, first_seen, last_seen)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    full_name = excluded.full_name,
+                    username = excluded.username,
+                    last_seen = excluded.last_seen
+                """,
+                (user_id, full_name, username, now, now),
+            )
+            return existing is None
+
+    def list_users(self, limit: int = 25) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT user_id, full_name, username, first_seen, last_seen, is_banned, number_limit
+                FROM users
+                ORDER BY last_seen DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_all_users_basic(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT user_id, full_name, username, is_banned
+                FROM users
+                ORDER BY last_seen DESC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_user_number_limit(self, user_id: int) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT number_limit FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        if not row or row["number_limit"] is None:
+            return 1
+        return max(1, min(15, int(row["number_limit"])))
+
+    def set_user_number_limit(self, user_id: int, limit: int) -> bool:
+        clamped = max(1, min(15, int(limit)))
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE users SET number_limit = ? WHERE user_id = ?",
+                (clamped, user_id),
+            )
+            return cur.rowcount > 0
+
+    def is_user_banned(self, user_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute("SELECT is_banned FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return bool(row and row["is_banned"])
+
+    def set_user_banned(self, user_id: int, banned: bool) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE users SET is_banned = ? WHERE user_id = ?",
+                (1 if banned else 0, user_id),
+            )
+            return cur.rowcount > 0
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+
+    def get_all_user_ids(self) -> list[int]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT user_id FROM users WHERE is_banned = 0").fetchall()
+        return [int(r["user_id"]) for r in rows]
+
+    def upsert_number(self, number: str, range_name: str = "Unknown") -> None:
+        clean_num = number.strip().lstrip("+")
+        if not clean_num:
+            return
+        now = int(time.time())
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO numbers (number, range_name, status, added_at)
+                VALUES (?, ?, 'available', ?)
+                ON CONFLICT(number) DO UPDATE SET
+                    range_name = CASE
+                        WHEN excluded.range_name != 'Unknown' THEN excluded.range_name
+                        ELSE numbers.range_name
+                    END,
+                    status = CASE
+                        WHEN numbers.status = 'removed' THEN 'available'
+                        ELSE numbers.status
+                    END,
+                    added_at = CASE
+                        WHEN numbers.status = 'removed' THEN excluded.added_at
+                        ELSE numbers.added_at
+                    END
+                """,
+                (clean_num, range_name or "Unknown", now),
+            )
+
+    def bulk_upsert_numbers(self, items: list[tuple[str, str]]) -> int:
+        added = 0
+        now = int(time.time())
+        with self._connect() as conn:
+            for number, range_name in items:
+                clean_num = number.strip().lstrip("+")
+                if not clean_num:
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO numbers (number, range_name, status, added_at)
+                    VALUES (?, ?, 'available', ?)
+                    ON CONFLICT(number) DO UPDATE SET
+                        range_name = CASE
+                            WHEN excluded.range_name != 'Unknown' THEN excluded.range_name
+                            ELSE numbers.range_name
+                        END,
+                        status = CASE
+                            WHEN numbers.status = 'removed' THEN 'available'
+                            ELSE numbers.status
+                        END,
+                        added_at = CASE
+                            WHEN numbers.status = 'removed' THEN excluded.added_at
+                            ELSE numbers.added_at
+                        END
+                    """,
+                    (clean_num, range_name or "Unknown", now),
+                )
+                added += 1
+        return added
+
+    def deactivate_number(self, number: str) -> None:
+        clean_num = number.strip().lstrip("+")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE numbers SET status = 'removed', assigned_to = NULL, assigned_at = NULL WHERE number = ?",
+                (clean_num,),
+            )
+
+    def list_available_ranges(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT range_name, COUNT(*) AS available_count
+                FROM numbers
+                WHERE status = 'available'
+                GROUP BY range_name
+                ORDER BY available_count DESC, range_name ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_user_number(self, user_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT number, range_name, assigned_at, has_received_sms
+                FROM numbers
+                WHERE assigned_to = ? AND status = 'assigned'
+                LIMIT 1
+                """,
+                (user_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def _release_current_for_user(self, conn: sqlite3.Connection, user_id: int) -> str | None:
+        row = conn.execute(
+            """
+            SELECT number, has_received_sms
+            FROM numbers
+            WHERE assigned_to = ? AND status = 'assigned'
+            LIMIT 1
+            """,
+            (user_id,),
+        ).fetchone()
+        if not row:
+            return None
+
+        # If an SMS was received on this number, mark it permanently 'used' so it NEVER repeats.
+        next_status = "used" if row["has_received_sms"] else "available"
+        conn.execute(
+            "UPDATE numbers SET status = ?, assigned_to = NULL, assigned_at = NULL WHERE number = ?",
+            (next_status, row["number"]),
+        )
+        return str(row["number"])
+
+    def release_user_number(self, user_id: int) -> str | None:
+        with self._connect() as conn:
+            return self._release_current_for_user(conn, user_id)
+
+    def assign_number_to_user(
+        self,
+        user_id: int,
+        range_name: str | None = None,
+        service_name: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Release user's previous number (marking it 'used' if it got SMS) and assign a fresh one."""
+        now = int(time.time())
+        with self._connect() as conn:
+            self._release_current_for_user(conn, user_id)
+
+            row = None
+            if range_name:
+                row = conn.execute(
+                    """
+                    SELECT n.number, n.range_name
+                    FROM numbers n
+                    WHERE n.status = 'available'
+                      AND LOWER(n.range_name) = LOWER(?)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM user_number_history h
+                          WHERE h.user_id = ? AND h.number = n.number
+                      )
+                    ORDER BY RANDOM()
+                    LIMIT 1
+                    """,
+                    (range_name, user_id),
+                ).fetchone()
+            elif service_name and service_name != "Any Service":
+                # Prefer ranges that have the most Live Traffic in the last 30 min for this service
+                cutoff_30m = now - 1800
+                row = conn.execute(
+                    """
+                    SELECT n.number, n.range_name
+                    FROM numbers n
+                    LEFT JOIN (
+                        SELECT range_name, COUNT(*) AS hits
+                        FROM messages
+                        WHERE LOWER(source) LIKE ? AND created_at >= ?
+                        GROUP BY range_name
+                    ) t ON t.range_name = n.range_name
+                    WHERE n.status = 'available'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM user_number_history h
+                          WHERE h.user_id = ? AND h.number = n.number
+                      )
+                    ORDER BY COALESCE(t.hits, 0) DESC, RANDOM()
+                    LIMIT 1
+                    """,
+                    (f"%{service_name.lower()}%", cutoff_30m, user_id),
+                ).fetchone()
+
+            if row is None and not range_name:
+                row = conn.execute(
+                    """
+                    SELECT n.number, n.range_name
+                    FROM numbers n
+                    WHERE n.status = 'available'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM user_number_history h
+                          WHERE h.user_id = ? AND h.number = n.number
+                      )
+                    ORDER BY RANDOM()
+                    LIMIT 1
+                    """,
+                    (user_id,),
+                ).fetchone()
+
+            if not row:
+                return None
+
+            conn.execute(
+                """
+                UPDATE numbers
+                SET status = 'assigned', assigned_to = ?, assigned_at = ?
+                WHERE number = ?
+                """,
+                (user_id, now, row["number"]),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO user_number_history (user_id, number) VALUES (?, ?)",
+                (user_id, row["number"]),
+            )
+            return {"number": row["number"], "range_name": row["range_name"], "assigned_at": now}
+
+    def get_number_owner(self, number: str) -> int | None:
+        clean_num = number.strip().lstrip("+")
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT assigned_to FROM numbers WHERE number = ? AND status = 'assigned'",
+                (clean_num,),
+            ).fetchone()
+        if not row or row["assigned_to"] is None:
+            return None
+        return int(row["assigned_to"])
+
+    def mark_delivery_seen(self, delivery_id: str) -> bool:
+        """Return True if delivery_id is new, False if already seen."""
+        if not delivery_id:
+            return True
+        now = int(time.time())
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO deliveries (delivery_id, received_at) VALUES (?, ?)",
+                (delivery_id, now),
+            )
+            return cur.rowcount > 0
+
+    def save_message(
+        self,
+        number: str,
+        source: str,
+        message: str,
+        otp: str | None,
+        received_at: str,
+        range_name: str = "Unknown",
+    ) -> None:
+        clean_num = number.strip().lstrip("+")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO messages (number, range_name, source, message, otp, received_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, int(time.time())),
+            )
+            conn.execute(
+                "UPDATE numbers SET has_received_sms = 1 WHERE number = ?",
+                (clean_num,),
+            )
+
+    def save_synced_message(
+        self,
+        external_id: str,
+        number: str,
+        source: str,
+        message: str,
+        otp: str | None,
+        received_at: str,
+        range_name: str = "Unknown",
+    ) -> bool:
+        """Save a message pulled from IVAS GET /messages, deduplicating by external_id."""
+        clean_num = number.strip().lstrip("+")
+        dedup_key = f"api:{external_id}" if external_id else (
+            "api:" + hashlib.sha256(f"{clean_num}|{source}|{received_at}|{message}".encode("utf-8")).hexdigest()
+        )
+
+        created_ts = int(time.time())
+        if received_at:
+            try:
+                dt = datetime.datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+                created_ts = int(dt.timestamp())
+            except ValueError:
+                pass
+
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO deliveries (delivery_id, received_at) VALUES (?, ?)",
+                (dedup_key, created_ts),
+            )
+            if cur.rowcount == 0:
+                return False
+
+            conn.execute(
+                """
+                INSERT INTO messages (number, range_name, source, message, otp, received_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, created_ts),
+            )
+            return True
+
+    def get_messages_for_number(self, number: str, limit: int = 5) -> list[dict[str, Any]]:
+        clean_num = number.strip().lstrip("+")
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT source, message, otp, received_at
+                FROM messages
+                WHERE number = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (clean_num, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_live_traffic(self, minutes: int = 30, service_filter: str | None = None) -> dict[str, Any]:
+        """Return all services and top countries/ranges per service from recent SMS."""
+        cutoff = int(time.time()) - (minutes * 60)
+        with self._connect() as conn:
+            if service_filter:
+                rows = conn.execute(
+                    """
+                    SELECT m.source, m.range_name, COUNT(*) AS sms_count,
+                           COALESCE(a.avail, 0) AS available_numbers
+                    FROM messages m
+                    LEFT JOIN (
+                        SELECT range_name, COUNT(*) AS avail
+                        FROM numbers
+                        WHERE status = 'available'
+                        GROUP BY range_name
+                    ) a ON a.range_name = m.range_name
+                    WHERE m.created_at >= ? AND LOWER(m.source) LIKE ?
+                    GROUP BY m.source, m.range_name
+                    ORDER BY sms_count DESC
+                    LIMIT 20
+                    """,
+                    (cutoff, f"%{service_filter.lower()}%"),
+                ).fetchall()
+                return {"rows": [dict(r) for r in rows]}
+
+            top_services = conn.execute(
+                """
+                SELECT source, COUNT(*) AS sms_count
+                FROM messages
+                WHERE created_at >= ?
+                GROUP BY source
+                ORDER BY sms_count DESC
+                LIMIT 50
+                """,
+                (cutoff,),
+            ).fetchall()
+
+            by_service: list[dict[str, Any]] = []
+            for svc in top_services:
+                src = svc["source"]
+                top_ranges = conn.execute(
+                    """
+                    SELECT m.range_name, COUNT(*) AS sms_count,
+                           COALESCE(a.avail, 0) AS available_numbers
+                    FROM messages m
+                    LEFT JOIN (
+                        SELECT range_name, COUNT(*) AS avail
+                        FROM numbers
+                        WHERE status = 'available'
+                        GROUP BY range_name
+                    ) a ON a.range_name = m.range_name
+                    WHERE m.created_at >= ? AND m.source = ?
+                    GROUP BY m.range_name
+                    ORDER BY sms_count DESC
+                    LIMIT 3
+                    """,
+                    (cutoff, src),
+                ).fetchall()
+                by_service.append(
+                    {
+                        "source": src,
+                        "sms_count": int(svc["sms_count"]),
+                        "top_ranges": [dict(r) for r in top_ranges],
+                    }
+                )
+            return {"services": by_service}
+
+    def reset_used_numbers(self) -> int:
+        """Admin utility: reset 'used' numbers back to 'available' and clear history."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE numbers SET status = 'available', has_received_sms = 0 WHERE status = 'used'"
+            )
+            conn.execute("DELETE FROM user_number_history")
+            return cur.rowcount
+
+    def clear_available_numbers(self) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM numbers WHERE status = 'available'")
+            return cur.rowcount
+
+    def list_all_ranges_stock(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT range_name,
+                       SUM(CASE WHEN status = 'available' THEN 1 ELSE 0 END) AS avail,
+                       SUM(CASE WHEN status = 'assigned' THEN 1 ELSE 0 END) AS assigned,
+                       SUM(CASE WHEN status = 'used' THEN 1 ELSE 0 END) AS used
+                FROM numbers
+                WHERE status != 'removed'
+                GROUP BY range_name
+                ORDER BY avail DESC, range_name ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_range(self, range_name: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM numbers WHERE LOWER(range_name) = LOWER(?)",
+                (range_name.strip(),),
+            )
+            return cur.rowcount
+
+    def get_recent_messages(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT number, range_name, source, otp, message, received_at
+                FROM messages
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def cleanup_unused_numbers(self, max_age_minutes: int) -> int:
+        """Auto-remove available numbers (and unused ranges) older than max_age_minutes."""
+        if max_age_minutes <= 0:
+            return 0
+        cutoff = int(time.time()) - (max_age_minutes * 60)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE numbers
+                SET status = 'removed'
+                WHERE status = 'available' AND added_at > 0 AND added_at < ?
+                """,
+                (cutoff,),
+            )
+            return cur.rowcount
+
+    def get_stats(self) -> dict[str, int]:
+        with self._connect() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM numbers WHERE status != 'removed'").fetchone()[0]
+            available = conn.execute("SELECT COUNT(*) FROM numbers WHERE status = 'available'").fetchone()[0]
+            assigned = conn.execute("SELECT COUNT(*) FROM numbers WHERE status = 'assigned'").fetchone()[0]
+            used = conn.execute("SELECT COUNT(*) FROM numbers WHERE status = 'used'").fetchone()[0]
+            msg_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+            user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        return {
+            "total_numbers": int(total),
+            "available_numbers": int(available),
+            "assigned_numbers": int(assigned),
+            "used_numbers": int(used),
+            "total_messages": int(msg_count),
+            "total_users": int(user_count),
+        }
+
+    def save_mk_request(
+        self,
+        request_id: int,
+        user_id: int,
+        number: str,
+        country: str,
+        range_code: str,
+        service_name: str,
+        expires_at: str = "",
+    ) -> None:
+        clean_num = number.strip().lstrip("+")
+        now = int(time.time())
+        with self._connect() as conn:
+            # Mark any previous pending request by this user as superseded? Keep it active up to 15 min,
+            # or keep all active so they still get OTPs for 15 min.
+            conn.execute(
+                """
+                INSERT INTO mk_requests (request_id, user_id, number, country, range_code, service_name, status, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                ON CONFLICT(request_id) DO UPDATE SET
+                    status = 'pending',
+                    expires_at = excluded.expires_at
+                """,
+                (request_id, user_id, clean_num, country or "Unknown", range_code, service_name, expires_at, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO numbers (number, range_name, status, assigned_to, assigned_at, added_at)
+                VALUES (?, ?, 'assigned', ?, ?, ?)
+                ON CONFLICT(number) DO UPDATE SET
+                    range_name = excluded.range_name,
+                    status = 'assigned',
+                    assigned_to = excluded.assigned_to,
+                    assigned_at = excluded.assigned_at
+                """,
+                (clean_num, country or range_code or "Unknown", user_id, now, now),
+            )
+
+    def get_active_mk_requests(self) -> list[dict[str, Any]]:
+        cutoff = int(time.time()) - 960  # 15 min = 900s + small buffer
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT request_id, user_id, number, country, range_code, service_name, status, created_at
+                FROM mk_requests
+                WHERE status NOT IN ('expired', 'not_found')
+                  AND created_at >= ?
+                ORDER BY created_at DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_user_active_mk_requests(self, user_id: int) -> list[dict[str, Any]]:
+        cutoff = int(time.time()) - 900
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT request_id, number, country, range_code, service_name, status, created_at
+                FROM mk_requests
+                WHERE user_id = ?
+                  AND created_at >= ?
+                  AND status NOT IN ('expired', 'not_found')
+                ORDER BY created_at DESC
+                """,
+                (user_id, cutoff),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def count_user_active_mk_requests(self, user_id: int) -> int:
+        cutoff = int(time.time()) - 900
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM mk_requests
+                WHERE user_id = ?
+                  AND created_at >= ?
+                  AND status NOT IN ('expired', 'not_found')
+                """,
+                (user_id, cutoff),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def get_latest_mk_request_for_user(self, user_id: int) -> dict[str, Any] | None:
+        cutoff = int(time.time()) - 960
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT request_id, user_id, number, country, range_code, service_name, status, expires_at
+                FROM mk_requests
+                WHERE user_id = ? AND created_at >= ? AND status NOT IN ('expired', 'not_found')
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (user_id, cutoff),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_mk_request_status(self, request_id: int, status: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE mk_requests SET status = ? WHERE request_id = ?",
+                (status, request_id),
+            )
+
+    def mark_sms_id_seen(self, sms_id: str) -> bool:
+        """Return True if sms_id is new, False if already processed."""
+        if not sms_id:
+            return True
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO seen_sms_ids (sms_id, seen_at) VALUES (?, ?)",
+                (sms_id, int(time.time())),
+            )
+            return cur.rowcount > 0
+
+    def get_hidden_ranges(self) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT range_code FROM hidden_ranges").fetchall()
+        return {str(r["range_code"]) for r in rows}
+
+    def toggle_hidden_range(self, range_code: str) -> bool:
+        """Toggle range_code visibility; return True if now hidden, False if visible."""
+        code = range_code.strip()
+        with self._connect() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM hidden_ranges WHERE range_code = ?",
+                (code,),
+            ).fetchone()
+            if exists:
+                conn.execute("DELETE FROM hidden_ranges WHERE range_code = ?", (code,))
+                return False
+            conn.execute("INSERT OR IGNORE INTO hidden_ranges (range_code) VALUES (?)", (code,))
+            return True
+
+    def set_ranges_hidden(self, range_codes: list[str], hidden: bool) -> int:
+        with self._connect() as conn:
+            if hidden:
+                for code in range_codes:
+                    conn.execute("INSERT OR IGNORE INTO hidden_ranges (range_code) VALUES (?)", (code,))
+                return len(range_codes)
+            for code in range_codes:
+                conn.execute("DELETE FROM hidden_ranges WHERE range_code = ?", (code,))
+            return len(range_codes)
+
+    def get_hidden_services(self) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT service_name FROM hidden_services").fetchall()
+        return {str(r["service_name"]) for r in rows}
+
+    def toggle_hidden_service(self, service_name: str) -> bool:
+        """Toggle service visibility; return True if now hidden, False if visible."""
+        svc = service_name.strip()
+        with self._connect() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM hidden_services WHERE service_name = ?",
+                (svc,),
+            ).fetchone()
+            if exists:
+                conn.execute("DELETE FROM hidden_services WHERE service_name = ?", (svc,))
+                return False
+            conn.execute("INSERT OR IGNORE INTO hidden_services (service_name) VALUES (?)", (svc,))
+            return True
+
+    def log_action(
+        self,
+        user_id: int,
+        full_name: str,
+        username: str | None,
+        action: str,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_logs (user_id, full_name, username, action, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (user_id, full_name, username or "", action, int(time.time())),
+            )
+
+    def get_recent_logs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT user_id, full_name, username, action, created_at
+                FROM user_logs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_full_report_data(self) -> dict[str, Any]:
+        """Return overall bot stats, per-user numbers/codes breakdown, and recent SMS."""
+        with self._connect() as conn:
+            user_rows = conn.execute(
+                """
+                SELECT
+                    u.user_id,
+                    u.full_name,
+                    u.username,
+                    u.first_seen,
+                    u.last_seen,
+                    u.is_banned,
+                    u.number_limit,
+                    (SELECT COUNT(*) FROM mk_requests r WHERE r.user_id = u.user_id) AS numbers_taken,
+                    (
+                        SELECT COUNT(*)
+                        FROM messages m
+                        WHERE m.number IN (
+                            SELECT DISTINCT r2.number FROM mk_requests r2 WHERE r2.user_id = u.user_id
+                        )
+                    ) AS codes_received
+                FROM users u
+                ORDER BY codes_received DESC, numbers_taken DESC, u.last_seen DESC
+                """
+            ).fetchall()
+            total_reqs = conn.execute("SELECT COUNT(*) FROM mk_requests").fetchone()[0]
+            recent_sms = conn.execute(
+                """
+                SELECT number, range_name, source, otp, received_at, created_at
+                FROM messages
+                ORDER BY id DESC
+                LIMIT 50
+                """
+            ).fetchall()
+        stats = self.get_stats()
+        return {
+            "stats": {**stats, "total_requests": int(total_reqs)},
+            "users": [dict(r) for r in user_rows],
+            "recent_sms": [dict(r) for r in recent_sms],
+        }
+
+    def lookup_user_details(self, query: str) -> dict[str, Any] | None:
+        """Find a user by user_id or @username and return stats, active orders, and recent logs."""
+        q = query.strip().lstrip("@")
+        with self._connect() as conn:
+            if q.lstrip("-").isdigit():
+                user = conn.execute("SELECT * FROM users WHERE user_id = ?", (int(q),)).fetchone()
+            else:
+                user = conn.execute(
+                    "SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (q,)
+                ).fetchone()
+            if not user:
+                return None
+
+            uid = int(user["user_id"])
+            total_reqs = conn.execute(
+                "SELECT COUNT(*) FROM mk_requests WHERE user_id = ?", (uid,)
+            ).fetchone()[0]
+            total_codes = conn.execute(
+                """
+                SELECT COUNT(*) FROM messages m
+                WHERE m.number IN (SELECT DISTINCT number FROM mk_requests WHERE user_id = ?)
+                """,
+                (uid,),
+            ).fetchone()[0]
+            logs = conn.execute(
+                "SELECT action, created_at FROM user_logs WHERE user_id = ? ORDER BY id DESC LIMIT 5",
+                (uid,),
+            ).fetchall()
+
+        return {
+            "user": dict(user),
+            "total_requests": int(total_reqs),
+            "total_codes": int(total_codes),
+            "active_requests": self.get_user_active_mk_requests(uid),
+            "recent_logs": [dict(r) for r in logs],
+        }
+
+    def get_top_users(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Return top users ranked by OTP codes received."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    u.user_id,
+                    u.full_name,
+                    u.username,
+                    (SELECT COUNT(*) FROM mk_requests r WHERE r.user_id = u.user_id) AS numbers_taken,
+                    (
+                        SELECT COUNT(*) FROM messages m
+                        WHERE m.number IN (
+                            SELECT DISTINCT r2.number FROM mk_requests r2 WHERE r2.user_id = u.user_id
+                        )
+                    ) AS codes_received
+                FROM users u
+                ORDER BY codes_received DESC, numbers_taken DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def cleanup_old_logs(self, days: int = 7) -> int:
+        """Delete user_logs, seen_sms_ids, and deliveries older than `days`."""
+        cutoff = int(time.time()) - (days * 86400)
+        total_deleted = 0
+        with self._connect() as conn:
+            total_deleted += conn.execute("DELETE FROM user_logs WHERE created_at < ?", (cutoff,)).rowcount
+            total_deleted += conn.execute("DELETE FROM seen_sms_ids WHERE seen_at < ?", (cutoff,)).rowcount
+            total_deleted += conn.execute("DELETE FROM deliveries WHERE received_at < ?", (cutoff,)).rowcount
+        return total_deleted
+
+    def sync_mk_ranges(self, items: list[dict[str, Any]]) -> None:
+        """Persist live MK /access_list ranges and mark missing ranges inactive."""
+        if not items:
+            return
+        now = int(time.time())
+        active_codes: list[str] = []
+        with self._connect() as conn:
+            for it in items:
+                code = str(it.get("range") or it.get("range_code") or "").strip()
+                if not code:
+                    continue
+                active_codes.append(code)
+                country = str(it.get("country") or "Unknown").strip()
+                health = str(it.get("health") or it.get("status") or "unknown").strip()
+                svcs = it.get("services") or it.get("platforms") or "All Platforms"
+                if isinstance(svcs, list):
+                    svcs_str = ",".join(str(s).strip() for s in svcs if s)
+                else:
+                    svcs_str = str(svcs).strip() or "All Platforms"
+
+                conn.execute(
+                    """
+                    INSERT INTO dynamic_ranges (range_code, country, services, health, is_active, updated_at)
+                    VALUES (?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(range_code) DO UPDATE SET
+                        country = excluded.country,
+                        services = excluded.services,
+                        health = excluded.health,
+                        is_active = 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    (code, country, svcs_str, health, now),
+                )
+
+            if active_codes:
+                placeholders = ",".join("?" for _ in active_codes)
+                conn.execute(
+                    f"UPDATE dynamic_ranges SET is_active = 0, updated_at = ? WHERE range_code NOT IN ({placeholders})",
+                    [now, *active_codes],
+                )
+
+    def get_dynamic_ranges(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT range_code, country, services, health, is_active FROM dynamic_ranges"
+            ).fetchall()
+        return [dict(r) for r in rows]

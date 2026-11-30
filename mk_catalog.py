@@ -1,0 +1,229 @@
+"""MK Network service-to-country-range catalog."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class CountryRange:
+    label: str
+    country: str
+    range_code: str
+    services: tuple[str, ...]
+
+
+# "All Platforms" applies to all listed services
+_ALL = ("Facebook", "Instagram", "Imo", "Discord", "TikTok", "PayPal", "LinkedIn", "Viber", "All Platforms")
+
+MK_CATALOG: tuple[CountryRange, ...] = (
+    CountryRange("🇮🇹 Italy", "Italy", "393XXX", ("Facebook", "Instagram")),
+    CountryRange("🇰🇭 Cambodia", "Cambodia", "855XXX", ("Facebook", "Instagram")),
+    CountryRange("🇪🇹 Ethiopia", "Ethiopia", "251XXX", ("Facebook", "Instagram")),
+    CountryRange("🇪🇹 Ethiopia (9)", "Ethiopia", "2519XXX", ("Facebook", "Instagram")),
+    CountryRange("🇸🇾 Syria", "Syria", "963XXX", ("Facebook", "Imo", "Instagram")),
+    CountryRange("🇸🇾 Syria (9)", "Syria", "9639XXX", ("Facebook", "Imo", "Instagram")),
+    CountryRange("🇹🇿 Tanzania", "Tanzania", "255XXX", ("Facebook", "Instagram")),
+    CountryRange("🇸🇩 Sudan", "Sudan", "2491XXX", ("Facebook", "Instagram")),
+    CountryRange("🇦🇼 Aruba", "Aruba", "2977XXX", ("Facebook",)),
+    CountryRange("🇬🇭 Ghana", "Ghana", "233XXX", ("Facebook", "Instagram")),
+    CountryRange("🇨🇲 Cameroon", "Cameroon", "237XXX", ("Facebook", "Instagram")),
+    CountryRange("🇲🇿 Mozambique", "Mozambique", "2588XXX", ("Discord", "Facebook", "Instagram")),
+    CountryRange("🇳🇵 Nepal", "Nepal", "9779XXX", ("Discord", "Facebook")),
+    CountryRange("🇬🇳 Guinea", "Guinea", "2246XXX", ("Facebook", "Instagram")),
+    CountryRange("🇧🇾 Belarus", "Belarus", "3752XXX", ("Facebook",)),
+    CountryRange("🇲🇦 Morocco", "Morocco", "2126XXX", ("Facebook", "PayPal", "TikTok")),
+    CountryRange("🇲🇲 Myanmar", "Myanmar", "9596XXX", ("Facebook", "LinkedIn", "Viber")),
+    CountryRange("🇪🇨 Ecuador", "Ecuador", "5939XXX", ("Facebook",)),
+    CountryRange("🇱🇧 Lebanon", "Lebanon", "961XXX", ("Facebook", "Instagram")),
+    CountryRange("🇲🇷 Mauritania", "Mauritania", "2222XXX", ("Facebook", "Instagram")),
+    CountryRange("🇦🇫 Afghanistan", "Afghanistan", "937XXX", ("Facebook", "Instagram")),
+    CountryRange("🇲🇾 Malaysia", "Malaysia", "601XXX", ("Facebook",)),
+    CountryRange("🇧🇯 Benin", "Benin", "2290XXX", ("Facebook",)),
+    CountryRange("🇮🇶 Iraq", "Iraq", "9647XXX", ("Facebook",)),
+    CountryRange("🇮🇳 India", "India", "919XXX", ("Other", "All Platforms")),
+    CountryRange("🇿🇲 Zambia", "Zambia", "260XXX", ("Facebook", "Instagram")),
+    CountryRange("🇲🇼 Malawi", "Malawi", "2652XXX", ("Facebook",)),
+    CountryRange("🇱🇾 Libya", "Libya", "2189XXX", ("Facebook", "Instagram")),
+    CountryRange("🇦🇴 Angola", "Angola", "2449XXX", _ALL),
+    CountryRange("🇲🇱 Mali", "Mali", "223XXX", _ALL),
+    CountryRange("🇷🇺 Russia", "Russia", "79XXX", _ALL),
+    CountryRange("🇺🇿 Uzbekistan", "Uzbekistan", "9989XXX", _ALL),
+)
+
+SERVICE_CHOICES: tuple[str, ...] = (
+    "Facebook",
+    "Instagram",
+    "Imo",
+    "Discord",
+    "TikTok",
+    "PayPal",
+    "LinkedIn",
+    "Viber",
+    "All Platforms",
+)
+
+
+def get_countries_for_service(
+    service_name: str,
+    dynamic_rows: list[dict] | None = None,
+) -> list[CountryRange]:
+    """Return CountryRange items for a service, merged with live MK dynamic_ranges."""
+    dyn_by_code: dict[str, dict] = {}
+    if dynamic_rows:
+        for row in dynamic_rows:
+            dyn_by_code[str(row["range_code"])] = row
+
+    result: list[CountryRange] = []
+    seen_codes: set[str] = set()
+
+    for c in MK_CATALOG:
+        seen_codes.add(c.range_code)
+        dyn = dyn_by_code.get(c.range_code)
+        # If MK sync has run and explicitly marked this range inactive (removed), skip it
+        if dyn is not None and not dyn.get("is_active", 1):
+            continue
+        if service_name == "All Platforms" or service_name in c.services:
+            result.append(c)
+
+    # Append any brand-new ranges discovered from MK /access_list
+    if dynamic_rows:
+        for row in dynamic_rows:
+            code = str(row["range_code"])
+            if code in seen_codes or not row.get("is_active", 1):
+                continue
+            country = str(row.get("country") or "Unknown").strip()
+            flag, _ = format_country_with_flag(country)
+            svcs_raw = str(row.get("services") or "All Platforms")
+            if "all" in svcs_raw.lower():
+                svcs = _ALL
+            else:
+                svcs = tuple(s.strip() for s in svcs_raw.split(",") if s.strip()) or _ALL
+            if service_name == "All Platforms" or any(s.lower() == service_name.lower() for s in svcs):
+                result.append(CountryRange(f"{flag} {country}", country, code, svcs))
+
+    return result
+
+
+def find_country_by_label(
+    label: str,
+    dynamic_rows: list[dict] | None = None,
+) -> CountryRange | None:
+    clean = label.replace("🔥", "").strip().lower()
+    for c in MK_CATALOG:
+        if c.label.lower() == clean or c.country.lower() == clean or c.range_code.lower() == clean:
+            return c
+    if dynamic_rows:
+        for row in dynamic_rows:
+            code = str(row["range_code"])
+            country = str(row.get("country") or "Unknown").strip()
+            flag, _ = format_country_with_flag(country)
+            lbl = f"{flag} {country}"
+            if lbl.lower() == clean or country.lower() == clean or code.lower() == clean:
+                return CountryRange(lbl, country, code, _ALL)
+    return None
+
+
+COUNTRY_META: dict[str, tuple[str, str]] = {
+    "afghanistan": ("🇦🇫", "AF"), "albania": ("🇦🇱", "AL"), "algeria": ("🇩🇿", "DZ"),
+    "angola": ("🇦🇴", "AO"), "argentina": ("🇦🇷", "AR"), "armenia": ("🇦🇲", "AM"),
+    "aruba": ("🇦🇼", "AW"), "australia": ("🇦🇺", "AU"), "austria": ("🇦🇹", "AT"),
+    "azerbaijan": ("🇦🇿", "AZ"), "bahrain": ("🇧🇭", "BH"), "bangladesh": ("🇧🇩", "BD"),
+    "belarus": ("🇧🇾", "BY"), "belgium": ("🇧🇪", "BE"), "benin": ("🇧🇯", "BJ"),
+    "bolivia": ("🇧🇴", "BO"), "bosnia": ("🇧🇦", "BA"), "botswana": ("🇧🇼", "BW"),
+    "brazil": ("🇧🇷", "BR"), "bulgaria": ("🇧🇬", "BG"), "burkina faso": ("🇧🇫", "BF"),
+    "burundi": ("🇧🇮", "BI"), "cambodia": ("🇰🇭", "KH"), "cameroon": ("🇨🇲", "CM"),
+    "canada": ("🇨🇦", "CA"), "chad": ("🇹🇩", "TD"), "chile": ("🇨🇱", "CL"),
+    "china": ("🇨🇳", "CN"), "colombia": ("🇨🇴", "CO"), "congo": ("🇨🇬", "CG"),
+    "costa rica": ("🇨🇷", "CR"), "croatia": ("🇭🇷", "HR"), "cuba": ("🇨🇺", "CU"),
+    "cyprus": ("🇨🇾", "CY"), "czechia": ("🇨🇿", "CZ"), "czech republic": ("🇨🇿", "CZ"),
+    "denmark": ("🇩🇰", "DK"), "djibouti": ("🇩🇯", "DJ"), "dominican republic": ("🇩🇴", "DO"),
+    "ecuador": ("🇪🇨", "EC"), "egypt": ("🇪🇬", "EG"), "el salvador": ("🇸🇻", "SV"),
+    "estonia": ("🇪🇪", "EE"), "ethiopia": ("🇪🇹", "ET"), "finland": ("🇫🇮", "FI"),
+    "france": ("🇫🇷", "FR"), "gabon": ("🇬🇦", "GA"), "gambia": ("🇬🇲", "GM"),
+    "georgia": ("🇬🇪", "GE"), "germany": ("🇩🇪", "DE"), "ghana": ("🇬🇭", "GH"),
+    "greece": ("🇬🇷", "GR"), "guatemala": ("🇬🇹", "GT"), "guinea": ("🇬🇳", "GN"),
+    "haiti": ("🇭🇹", "HT"), "honduras": ("🇭🇳", "HN"), "hong kong": ("🇭🇰", "HK"),
+    "hungary": ("🇭🇺", "HU"), "india": ("🇮🇳", "IN"), "indonesia": ("🇮🇩", "ID"),
+    "iran": ("🇮🇷", "IR"), "iraq": ("🇮🇶", "IQ"), "ireland": ("🇮🇪", "IE"),
+    "israel": ("🇮🇱", "IL"), "italy": ("🇮🇹", "IT"), "ivory coast": ("🇨🇮", "CI"),
+    "jamaica": ("🇯🇲", "JM"), "japan": ("🇯🇵", "JP"), "jordan": ("🇯🇴", "JO"),
+    "kazakhstan": ("🇰🇿", "KZ"), "kenya": ("🇰🇪", "KE"), "kuwait": ("🇰🇼", "KW"),
+    "kyrgyzstan": ("🇰🇬", "KG"), "laos": ("🇱🇦", "LA"), "latvia": ("🇱🇻", "LV"),
+    "lebanon": ("🇱🇧", "LB"), "liberia": ("🇱🇷", "LR"), "libya": ("🇱🇾", "LY"),
+    "lithuania": ("🇱🇹", "LT"), "madagascar": ("🇲🇬", "MG"), "malawi": ("🇲🇼", "MW"),
+    "malaysia": ("🇲🇾", "MY"), "mali": ("🇲🇱", "ML"), "mauritania": ("🇲🇷", "MR"),
+    "mexico": ("🇲🇽", "MX"), "moldova": ("🇲🇩", "MD"), "mongolia": ("🇲🇳", "MN"),
+    "morocco": ("🇲🇦", "MA"), "mozambique": ("🇲🇿", "MZ"), "myanmar": ("🇲🇲", "MM"),
+    "namibia": ("🇳🇦", "NA"), "nepal": ("🇳🇵", "NP"), "netherlands": ("🇳🇱", "NL"),
+    "new zealand": ("🇳🇿", "NZ"), "nicaragua": ("🇳🇮", "NI"), "niger": ("🇳🇪", "NE"),
+    "nigeria": ("🇳🇬", "NG"), "north macedonia": ("🇲🇰", "MK"), "norway": ("🇳🇴", "NO"),
+    "oman": ("🇴🇲", "OM"), "pakistan": ("🇵🇰", "PK"), "palestine": ("🇵🇸", "PS"),
+    "panama": ("🇵🇦", "PA"), "paraguay": ("🇵🇾", "PY"), "peru": ("🇵🇪", "PE"),
+    "philippines": ("🇵🇭", "PH"), "poland": ("🇵🇱", "PL"), "portugal": ("🇵🇹", "PT"),
+    "qatar": ("🇶🇦", "QA"), "romania": ("🇷🇴", "RO"), "russia": ("🇷🇺", "RU"),
+    "rwanda": ("🇷🇼", "RW"), "saudi arabia": ("🇸🇦", "SA"), "senegal": ("🇸🇳", "SN"),
+    "serbia": ("🇷🇸", "RS"), "sierra leone": ("🇸🇱", "SL"), "singapore": ("🇸🇬", "SG"),
+    "slovakia": ("🇸🇰", "SK"), "slovenia": ("🇸🇮", "SI"), "somalia": ("🇸🇴", "SO"),
+    "south africa": ("🇿🇦", "ZA"), "south korea": ("🇰🇷", "KR"), "south sudan": ("🇸🇸", "SS"),
+    "spain": ("🇪🇸", "ES"), "sri lanka": ("🇱🇰", "LK"), "sudan": ("🇸🇩", "SD"),
+    "sweden": ("🇸🇪", "SE"), "switzerland": ("🇨🇭", "CH"), "syria": ("🇸🇾", "SY"),
+    "taiwan": ("🇹🇼", "TW"), "tajikistan": ("🇹🇯", "TJ"), "tanzania": ("🇹🇿", "TZ"),
+    "thailand": ("🇹🇭", "TH"), "togo": ("🇹🇬", "TG"), "tunisia": ("🇹🇳", "TN"),
+    "turkey": ("🇹🇷", "TR"), "turkmenistan": ("🇹🇲", "TM"), "uganda": ("🇺🇬", "UG"),
+    "ukraine": ("🇺🇦", "UA"), "united arab emirates": ("🇦🇪", "AE"), "uae": ("🇦🇪", "AE"),
+    "united kingdom": ("🇬🇧", "GB"), "uk": ("🇬🇧", "GB"), "united states": ("🇺🇸", "US"),
+    "usa": ("🇺🇸", "US"), "uruguay": ("🇺🇾", "UY"), "uzbekistan": ("🇺🇿", "UZ"),
+    "venezuela": ("🇻🇪", "VE"), "vietnam": ("🇻🇳", "VN"), "yemen": ("🇾🇪", "YE"),
+    "zambia": ("🇿🇲", "ZM"), "zimbabwe": ("🇿🇼", "ZW"),
+}
+
+_PREFIX_FLAGS: tuple[tuple[str, str], ...] = (
+    ("880", "🇧🇩"), ("855", "🇰🇭"), ("856", "🇱🇦"), ("998", "🇺🇿"), ("996", "🇰🇬"),
+    ("995", "🇬🇪"), ("994", "🇦🇿"), ("993", "🇹🇲"), ("992", "🇹🇯"), ("977", "🇳🇵"),
+    ("976", "🇲🇳"), ("975", "🇧🇹"), ("974", "🇶🇦"), ("973", "🇧🇭"), ("972", "🇮🇱"),
+    ("971", "🇦🇪"), ("970", "🇵🇸"), ("968", "🇴🇲"), ("967", "🇾🇪"), ("966", "🇸🇦"),
+    ("965", "🇰🇼"), ("964", "🇮🇶"), ("963", "🇸🇾"), ("962", "🇯🇴"), ("961", "🇱🇧"),
+    ("598", "🇺🇾"), ("595", "🇵🇾"), ("593", "🇪🇨"), ("591", "🇧🇴"), ("509", "🇭🇹"),
+    ("507", "🇵🇦"), ("506", "🇨🇷"), ("505", "🇳🇮"), ("504", "🇭🇳"), ("503", "🇸🇻"),
+    ("502", "🇬🇹"), ("380", "🇺🇦"), ("375", "🇧🇾"), ("373", "🇲🇩"), ("372", "🇪🇪"),
+    ("371", "🇱🇻"), ("370", "🇱🇹"), ("358", "🇫🇮"), ("353", "🇮🇪"), ("351", "🇵🇹"),
+    ("297", "🇦🇼"), ("265", "🇲🇼"), ("263", "🇿🇼"), ("260", "🇿🇲"), ("258", "🇲🇿"),
+    ("257", "🇧🇮"), ("256", "🇺🇬"), ("255", "🇹🇿"), ("254", "🇰🇪"), ("252", "🇸🇴"),
+    ("251", "🇪🇹"), ("250", "🇷🇼"), ("249", "🇸🇩"), ("244", "🇦🇴"), ("241", "🇬🇦"),
+    ("237", "🇨🇲"), ("234", "🇳🇬"), ("233", "🇬🇭"), ("232", "🇸🇱"), ("231", "🇱🇷"),
+    ("229", "🇧🇯"), ("228", "🇹🇬"), ("227", "🇳🇪"), ("226", "🇧🇫"), ("225", "🇨🇮"),
+    ("224", "🇬🇳"), ("223", "🇲🇱"), ("222", "🇲🇷"), ("221", "🇸🇳"), ("220", "🇬🇲"),
+    ("218", "🇱🇾"), ("216", "🇹🇳"), ("213", "🇩🇿"), ("212", "🇲🇦"), ("98", "🇮🇷"),
+    ("95", "🇲🇲"), ("94", "🇱🇰"), ("93", "🇦🇫"), ("92", "🇵🇰"), ("91", "🇮🇳"),
+    ("90", "🇹🇷"), ("86", "🇨🇳"), ("84", "🇻🇳"), ("82", "🇰🇷"), ("81", "🇯🇵"),
+    ("66", "🇹🇭"), ("65", "🇸🇬"), ("64", "🇳🇿"), ("63", "🇵🇭"), ("62", "🇮🇩"),
+    ("61", "🇦🇺"), ("60", "🇲🇾"), ("58", "🇻🇪"), ("57", "🇨🇴"), ("56", "🇨🇱"),
+    ("55", "🇧🇷"), ("54", "🇦🇷"), ("53", "🇨🇺"), ("52", "🇲🇽"), ("51", "🇵🇪"),
+    ("49", "🇩🇪"), ("48", "🇵🇱"), ("47", "🇳🇴"), ("46", "🇸🇪"), ("45", "🇩🇰"),
+    ("44", "🇬🇧"), ("43", "🇦🇹"), ("41", "🇨🇭"), ("40", "🇷🇴"), ("39", "🇮🇹"),
+    ("36", "🇭🇺"), ("34", "🇪🇸"), ("33", "🇫🇷"), ("32", "🇧🇪"), ("31", "🇳🇱"),
+    ("30", "🇬🇷"), ("27", "🇿🇦"), ("20", "🇪🇬"), ("7", "🇷🇺"), ("1", "🇺🇸"),
+)
+
+
+def flag_for_number(number: str) -> str:
+    digits = str(number or "").strip().lstrip("+")
+    for prefix, flag in _PREFIX_FLAGS:
+        if digits.startswith(prefix):
+            return flag
+    return "🌍"
+
+
+def format_country_with_flag(country: str, number: str = "") -> tuple[str, str]:
+    """Return (flag_emoji, 'Flag Country (CODE)') for a country name or phone number."""
+    clean = str(country or "Unknown").strip()
+    meta = COUNTRY_META.get(clean.lower())
+    if meta:
+        flag, code = meta
+        return flag, f"{flag} {clean} ({code})"
+    # Fallback by number dialing prefix
+    if number:
+        flag = flag_for_number(number)
+        return flag, f"{flag} {clean}"
+    return "🌍", clean

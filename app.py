@@ -1,0 +1,383 @@
+"""Telegram Bot runner + MK Network OTP polling + health server."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI
+
+from bot_logic import TelegramBotHandler, otp_group_inline_keyboard, user_otp_inline_keyboard
+from db import BotDatabase
+from formatter import extract_otp, format_otp_group_message, format_user_otp_message
+from mk_catalog import format_country_with_flag
+from mk_client import MKNetworkError
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+# Prevent httpx from logging full Telegram Bot API URLs (which contain the bot token)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logger = logging.getLogger("mk-telegram-bot")
+
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_LOG_CHAT_ID = os.getenv("TELEGRAM_LOG_CHAT_ID", "").strip()
+TELEGRAM_THREAD_ID = os.getenv("TELEGRAM_THREAD_ID", "").strip()
+AUTO_REMOVE_UNUSED_MINUTES = int(os.getenv("AUTO_REMOVE_UNUSED_MINUTES", "60"))
+MK_POLL_INTERVAL_SECONDS = float(os.getenv("MK_POLL_INTERVAL_SECONDS", "2.0"))
+DB_PATH = os.getenv("DB_PATH", "bot.db").strip()
+
+db = BotDatabase(DB_PATH)
+
+
+async def _auto_cleanup_loop(stop_event: asyncio.Event) -> None:
+    """Periodically auto-remove unused numbers and weekly-clean logs/cache (>7 days)."""
+    while not stop_event.is_set():
+        if AUTO_REMOVE_UNUSED_MINUTES > 0:
+            removed = db.cleanup_unused_numbers(AUTO_REMOVE_UNUSED_MINUTES)
+            if removed:
+                logger.info("Auto-removed %d unused numbers older than %d min", removed, AUTO_REMOVE_UNUSED_MINUTES)
+        cleaned = db.cleanup_old_logs(days=7)
+        if cleaned:
+            logger.info("Weekly auto-clean removed %d old log/cache rows (>7 days)", cleaned)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=300)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
+    """Poll POST /check/status every 2s in parallel batches for 1000+ active users."""
+    thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
+    mk_sem = asyncio.Semaphore(5)
+    tg_sem = asyncio.Semaphore(25)
+
+    async def _poll_chunk(chunk: list[int]) -> list[dict[str, Any]]:
+        async with mk_sem:
+            data = await bot.mk.check_status(chunk)
+            return data.get("results") or []
+
+    async def _deliver_otp(req_info: dict[str, Any], item: dict[str, Any], m: dict[str, Any]) -> None:
+        sms_id = str(m.get("sms_id") or "")
+        if not db.mark_sms_id_seen(sms_id):
+            return
+
+        full_sms = str(m.get("full_sms") or "")
+        otp = str(m.get("otp_code") or "") or extract_otp(full_sms)
+        num = str(item.get("full_number") or item.get("number") or req_info["number"]).lstrip("+")
+        country = str(item.get("country") or req_info["country"])
+        svc = str(req_info["service_name"] or "Service")
+
+        db.save_message(
+            number=num,
+            source=svc,
+            message=full_sms or f"OTP: {otp or ''}",
+            otp=otp,
+            received_at=str(m.get("received_at") or ""),
+            range_name=country,
+        )
+
+        payload = {
+            "source": svc,
+            "number": num,
+            "range_name": country,
+            "message": full_sms or str(otp or ""),
+        }
+        user_text, user_otp = format_user_otp_message(payload)
+        final_otp = otp or user_otp
+
+        async with tg_sem:
+            try:
+                await bot.send_message(
+                    req_info["user_id"],
+                    user_text,
+                    reply_markup=user_otp_inline_keyboard(final_otp),
+                )
+            except Exception as exc:
+                logger.warning("Failed to deliver OTP to user %s: %s", req_info["user_id"], exc)
+
+            if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+                try:
+                    group_text, _ = format_otp_group_message(payload)
+                    group_markup = otp_group_inline_keyboard(final_otp, bot.bot_username)
+                    await bot.send_message(
+                        TELEGRAM_LOG_CHAT_ID,
+                        group_text,
+                        reply_markup=group_markup,
+                        message_thread_id=thread_id,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to deliver OTP to group %s: %s", TELEGRAM_LOG_CHAT_ID, exc)
+
+    while not stop_event.is_set():
+        if bot.mk.is_configured:
+            active_reqs = db.get_active_mk_requests()
+            if active_reqs:
+                req_map = {int(r["request_id"]): r for r in active_reqs}
+                all_ids = list(req_map.keys())
+                chunks = [all_ids[i : i + 100] for i in range(0, len(all_ids), 100)]
+                try:
+                    chunk_results = await asyncio.gather(*(_poll_chunk(c) for c in chunks))
+                    results = [item for sub in chunk_results for item in sub]
+                    deliver_tasks: list[asyncio.Task[None]] = []
+
+                    for item in results:
+                        req_id = int(item.get("request_id", 0))
+                        req_info = req_map.get(req_id)
+                        if not req_info:
+                            continue
+
+                        status = str(item.get("status") or "pending")
+                        if status in ("expired", "not_found"):
+                            db.update_mk_request_status(req_id, status)
+                            if status == "expired" and req_info["status"] != "expired":
+                                num_disp = f"+{req_info['number']}"
+                                exp_flag, _ = format_country_with_flag(req_info.get("country", ""), req_info["number"])
+                                deliver_tasks.append(
+                                    asyncio.create_task(
+                                        bot.send_message(
+                                            req_info["user_id"],
+                                            "Number Expired (15 min)",
+                                            reply_markup={
+                                                "inline_keyboard": [
+                                                    [{"text": f"{exp_flag} {num_disp}", "copy_text": {"text": num_disp}, "style": "primary"}],
+                                                    [{"text": "NUMBER EXPIRED (15 MIN)", "callback_data": "noop", "style": "danger"}],
+                                                ]
+                                            },
+                                        )
+                                    )
+                                )
+                            continue
+
+                        if status != req_info["status"]:
+                            db.update_mk_request_status(req_id, status)
+
+                        messages = item.get("messages") or []
+                        if not messages and (item.get("otp_code") or item.get("full_sms")):
+                            messages = [{
+                                "sms_id": f"req:{req_id}:{item.get('otp_code') or item.get('full_sms')}",
+                                "otp_code": item.get("otp_code") or "",
+                                "full_sms": item.get("full_sms") or "",
+                                "received_at": item.get("received_at") or "",
+                            }]
+
+                        for m in messages:
+                            deliver_tasks.append(asyncio.create_task(_deliver_otp(req_info, item, m)))
+
+                    if deliver_tasks:
+                        await asyncio.gather(*deliver_tasks, return_exceptions=True)
+
+                except MKNetworkError as exc:
+                    if exc.status_code == 429:
+                        logger.warning("MK /check/status rate-limited (429); backing off 8s")
+                        await asyncio.sleep(8)
+                    else:
+                        logger.warning("MK /check/status error (%s): %s", exc.status_code, exc.message)
+                except Exception as exc:
+                    logger.exception("Unexpected MK poll error: %s", exc)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=max(1.5, MK_POLL_INTERVAL_SECONDS))
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
+    """Monitor MK /access_list every 2 min, sync live catalog, and notify ADMIN_IDS with clean cards."""
+    prev_ranges: dict[str, dict[str, Any]] | None = None
+    last_api_error: int | None = None
+
+    while not stop_event.is_set():
+        if bot.mk.is_configured:
+            try:
+                acc = await bot.mk.access_list(limit=500)
+                items = bot._extract_items(acc)
+                if items:
+                    db.sync_mk_ranges(items)
+
+                curr_ranges: dict[str, dict[str, Any]] = {}
+                for it in items:
+                    rng = str(it.get("range") or it.get("range_code") or "").strip()
+                    if not rng:
+                        continue
+                    curr_ranges[rng] = {
+                        "country": str(it.get("country") or "Unknown").strip(),
+                        "health": str(it.get("health") or it.get("status") or "unknown").strip(),
+                        "services": it.get("services") or it.get("platforms") or "All Platforms",
+                    }
+
+                if last_api_error is not None and bot.admin_ids:
+                    await bot._notify_admins("✅ <b>MK Network API is back online!</b>")
+                    last_api_error = None
+
+                if prev_ranges is not None and bot.admin_ids:
+                    added = [r for r in curr_ranges if r not in prev_ranges]
+                    removed = [r for r in prev_ranges if r not in curr_ranges]
+                    upgraded = [
+                        r for r, info in curr_ranges.items()
+                        if r in prev_ranges
+                        and "excellent" in info["health"].lower()
+                        and "excellent" not in prev_ranges[r]["health"].lower()
+                    ]
+
+                    blocks: list[str] = []
+                    if added:
+                        blocks.append("🆕 <b>NEW RANGE ADDED (Auto-added to User Menu & Hide/Show)</b>")
+                        for r in added[:10]:
+                            info = curr_ranges[r]
+                            _, c_disp = format_country_with_flag(info["country"], r)
+                            svcs = info["services"]
+                            if isinstance(svcs, list):
+                                svcs = ", ".join(str(s) for s in svcs)
+                            blocks.append(
+                                f"• <b>{c_disp}</b> (<code>{r}</code>)\n"
+                                f"  <i>Services: {svcs} | Health: {info['health']}</i>"
+                            )
+
+                    if upgraded:
+                        blocks.append("\n🔥 <b>NOW EXCELLENT (Real-Time)</b>")
+                        for r in upgraded[:10]:
+                            info = curr_ranges[r]
+                            _, c_disp = format_country_with_flag(info["country"], r)
+                            blocks.append(f"• <b>{c_disp}</b> (<code>{r}</code>)")
+
+                    if removed:
+                        blocks.append("\n❌ <b>RANGE REMOVED (Auto-removed from User Menu)</b>")
+                        for r in removed[:10]:
+                            old_info = prev_ranges[r]
+                            _, c_disp = format_country_with_flag(old_info["country"], r)
+                            blocks.append(f"• <b>{c_disp}</b> (<code>{r}</code>)")
+
+                    if blocks:
+                        msg = (
+                            "╔══════════════════════╗\n"
+                            "  🔔 <b>MK NETWORK UPDATE</b>\n"
+                            "╚══════════════════════╝\n\n"
+                            + "\n".join(blocks)
+                        )
+                        await bot._notify_admins(msg)
+
+                prev_ranges = curr_ranges
+
+            except MKNetworkError as exc:
+                if exc.status_code in (401, 403, 500, 503) and exc.status_code != last_api_error:
+                    last_api_error = exc.status_code
+                    if bot.admin_ids:
+                        await bot._notify_admins(
+                            f"⚠️ <b>MK API Alert ({exc.status_code})</b>\n"
+                            f"<code>{exc.message}</code>"
+                        )
+            except Exception as exc:
+                logger.warning("MK monitor loop error: %s", exc)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=120)
+        except asyncio.TimeoutError:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if not TELEGRAM_BOT_TOKEN:
+        logger.warning("TELEGRAM_BOT_TOKEN is not set; Telegram bot will not start.")
+
+    stop_event = asyncio.Event()
+    crash_error = ""
+    limits = httpx.Limits(max_connections=120, max_keepalive_connections=40)
+    async with httpx.AsyncClient(timeout=35.0, limits=limits) as client:
+        bot = TelegramBotHandler(db=db, client=client)
+        app.state.http_client = client
+        app.state.bot = bot
+
+        # If previous run was killed abruptly without clean shutdown, notify admins on startup
+        if db.get_setting("bot_running", "0") == "1":
+            try:
+                await bot.send_full_report(reason="Recovered After Unexpected Stop / Crash")
+            except Exception as exc:
+                logger.warning("Failed to send recovery report: %s", exc)
+        db.set_setting("bot_running", "1")
+
+        def _on_task_done(t: asyncio.Task[Any]) -> None:
+            nonlocal crash_error
+            if not t.cancelled() and t.exception() is not None:
+                crash_error = repr(t.exception())
+                logger.error("Background task crashed: %s", crash_error)
+
+        async def _supervise(name: str, fn) -> None:
+            while not stop_event.is_set():
+                try:
+                    await fn()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    err_str = repr(exc)
+                    logger.exception("Task %s crashed (%s); auto-restarting in 3s...", name, err_str)
+                    try:
+                        await bot.send_full_report(
+                            reason=f"Auto-Recovered Task ({name})",
+                            error_detail=err_str,
+                        )
+                    except Exception:
+                        pass
+                    await asyncio.sleep(3)
+
+        polling_task = asyncio.create_task(_supervise("telegram_polling", lambda: bot.run_polling(stop_event)))
+        cleanup_task = asyncio.create_task(_supervise("auto_cleanup", lambda: _auto_cleanup_loop(stop_event)))
+        mk_poll_task = asyncio.create_task(_supervise("mk_status_poll", lambda: _mk_status_poll_loop(bot, stop_event)))
+        mk_monitor_task = asyncio.create_task(_supervise("mk_monitor", lambda: _mk_monitor_loop(bot, stop_event)))
+        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task):
+            task.add_done_callback(_on_task_done)
+
+        try:
+            yield
+        finally:
+            stop_event.set()
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task):
+                task.cancel()
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task):
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception as exc:
+                    crash_error = crash_error or repr(exc)
+
+            reason = "Bot Crashed" if crash_error else "Bot Stopped / Shutdown"
+            try:
+                await bot.send_full_report(reason=reason, error_detail=crash_error)
+            except Exception as exc:
+                logger.warning("Failed to send shutdown/crash report: %s", exc)
+            db.set_setting("bot_running", "0")
+
+
+app = FastAPI(title="MK Network Telegram Bot", lifespan=lifespan)
+
+
+@app.get("/")
+async def root() -> dict[str, Any]:
+    return {"ok": True, "service": "MK Network Telegram Bot"}
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    return {"ok": True, **db.get_stats()}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "app:app",
+        host=os.getenv("HOST", "0.0.0.0"),
+        port=int(os.getenv("PORT", "8000")),
+        reload=False,
+    )

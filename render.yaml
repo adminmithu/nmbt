@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: mk-network-telegram-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ADMIN_IDS
+        sync: false
+      - key: OTP_GROUP_URL
+        sync: false
+      - key: TELEGRAM_LOG_CHAT_ID
+        sync: false
+      - key: FORCE_JOIN_ENABLED
+        value: "true"
+      - key: FORCE_JOIN_CHAT_ID
+        value: ""
+      - key: MK_API_KEY
+        sync: false
+      - key: MK_API_BASE_URL
+        value: https://mknetworkbd.com/api/v3/public
+      - key: MK_POLL_INTERVAL_SECONDS
+        value: "2.0"
+      - key: AUTO_REMOVE_UNUSED_MINUTES
+        value: "60"
+      - key: DB_PATH
+        value: bot.db

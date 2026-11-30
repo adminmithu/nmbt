@@ -1,0 +1,2502 @@
+"""Interactive Telegram Bot logic using ReplyKeyboardMarkup only (no inline buttons)."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime
+import html
+import logging
+import os
+import re
+import signal
+import tempfile
+import time
+from typing import Any
+
+import httpx
+
+from db import BotDatabase
+from mk_catalog import (
+    SERVICE_CHOICES,
+    find_country_by_label,
+    flag_for_number,
+    format_country_with_flag,
+    get_countries_for_service,
+)
+from mk_client import MKNetworkClient, MKNetworkError
+
+logger = logging.getLogger("mk-telegram-bot")
+
+_RANGE_BTN_PATTERN = re.compile(r"^(.+?)\s*\(\d+\)$")
+_HIDE_BTN_PATTERN = re.compile(r"^[✅🚫]\s+.+?\(([^)]+)\)$")
+_TRAFFIC_SERVICES = ("Facebook", "Instagram", "Imo", "Discord", "TikTok", "PayPal")
+_PICK_SERVICES = SERVICE_CHOICES
+
+_TWO_DIGIT_CC = {
+    "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44",
+    "45", "46", "47", "48", "49", "51", "52", "53", "54", "55", "56", "57", "58",
+    "60", "61", "62", "63", "64", "65", "66", "81", "82", "84", "86", "90", "91",
+    "92", "93", "94", "95", "98",
+}
+
+
+def _strip_country_code(number: str) -> str:
+    """Remove leading international country code from a phone number."""
+    digits = number.strip().lstrip("+")
+    if len(digits) <= 7:
+        return digits
+    if digits[0] in ("1", "7") and len(digits) >= 10:
+        return digits[1:]
+    if digits[:2] in _TWO_DIGIT_CC and len(digits) >= 9:
+        return digits[2:]
+    if len(digits) >= 9:
+        return digits[3:]
+    return digits
+
+
+def _parse_admin_ids(raw: str) -> set[int]:
+    ids: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.lstrip("-").isdigit():
+            ids.add(int(part))
+    return ids
+
+
+def user_menu_keyboard(is_admin: bool = False) -> dict[str, Any]:
+    rows = [
+        [
+            {"text": "Get Number", "style": "success"},
+            {"text": "Live Traffic", "style": "primary"},
+        ],
+        [
+            {"text": "My Profile", "style": "primary"},
+            {"text": "Support", "style": "primary"},
+        ],
+    ]
+    if is_admin:
+        rows.append([{"text": "Admin Panel", "style": "danger"}])
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+    }
+
+
+def service_select_keyboard(hidden_services: set[str] | None = None) -> dict[str, Any]:
+    hidden = hidden_services or set()
+    rows: list[list[dict[str, str]]] = []
+    row: list[dict[str, str]] = []
+    for svc in SERVICE_CHOICES:
+        if svc in hidden:
+            continue
+        style = "success" if svc == "All Platforms" else "primary"
+        row.append({"text": svc, "style": style})
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "Back to Menu", "style": "danger"}])
+    return {"keyboard": rows, "resize_keyboard": True}
+
+
+def service_countries_keyboard(
+    service_name: str,
+    hidden_ranges: set[str] | None = None,
+    hot_ranges: set[str] | None = None,
+    dynamic_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    hidden = hidden_ranges or set()
+    hot = hot_ranges or set()
+    countries = [
+        c for c in get_countries_for_service(service_name, dynamic_rows=dynamic_rows)
+        if c.range_code not in hidden
+    ]
+    countries.sort(key=lambda c: 0 if (c.range_code in hot or c.country.lower() in hot) else 1)
+
+    rows: list[list[dict[str, str]]] = []
+    row: list[dict[str, str]] = []
+    for c in countries:
+        is_hot = c.range_code in hot or c.country.lower() in hot
+        text = f"{c.label} 🔥" if is_hot else c.label
+        row.append({"text": text, "style": "success" if is_hot else "primary"})
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([{"text": "Back to Menu", "style": "danger"}])
+    return {"keyboard": rows, "resize_keyboard": True}
+
+
+def admin_hide_countries_keyboard(
+    service_name: str,
+    hidden_ranges: set[str],
+    service_hidden: bool,
+    dynamic_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    countries = get_countries_for_service(service_name, dynamic_rows=dynamic_rows)
+    svc_btn = (
+        {"text": f"Show Service ({service_name})", "style": "success"}
+        if service_hidden
+        else {"text": f"Hide Service ({service_name})", "style": "danger"}
+    )
+    rows: list[list[dict[str, str]]] = [
+        [
+            {"text": f"Hide All ({service_name})", "style": "danger"},
+            {"text": f"Show All ({service_name})", "style": "success"},
+        ],
+        [svc_btn],
+    ]
+    row: list[dict[str, str]] = []
+    for c in countries:
+        is_hidden = c.range_code in hidden_ranges
+        icon = "🚫" if is_hidden else "✅"
+        row.append({
+            "text": f"{icon} {c.label} ({c.range_code})",
+            "style": "danger" if is_hidden else "success",
+        })
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([
+        {"text": "Back to Admin", "style": "primary"},
+        {"text": "Back to Menu", "style": "danger"},
+    ])
+    return {"keyboard": rows, "resize_keyboard": True}
+
+
+def number_card_inline_keyboard(
+    service_name: str,
+    full_number: str,
+    cc_removed: bool = False,
+    otp_group_url: str = "",
+    country: str = "",
+) -> dict[str, Any]:
+    display_num = _strip_country_code(full_number) if cc_removed else full_number
+    cc_btn_text = "ADD CC" if cc_removed else "REMOVE CC"
+    flag, _ = format_country_with_flag(country, full_number)
+
+    row3: list[dict[str, Any]] = [
+        {"text": "CHANGE NUMBER", "callback_data": "change_same_range", "style": "danger"}
+    ]
+    if otp_group_url.startswith(("http://", "https://")):
+        row3.append({"text": "OTP GROUP", "url": otp_group_url, "style": "primary"})
+
+    return {
+        "inline_keyboard": [
+            [{"text": service_name or "All Platforms", "callback_data": "noop", "style": "success"}],
+            [{"text": f"{flag} {display_num}", "copy_text": {"text": display_num}, "style": "primary"}],
+            row3,
+            [
+                {"text": cc_btn_text, "callback_data": "toggle_cc", "style": "primary"},
+                {"text": "⬅️ BACK", "callback_data": "back_to_menu", "style": "danger"},
+            ],
+        ]
+    }
+
+
+def otp_group_inline_keyboard(otp: str | None, bot_username: str) -> dict[str, Any] | None:
+    row: list[dict[str, Any]] = []
+    if otp:
+        row.append({"text": otp, "copy_text": {"text": otp}, "style": "success"})
+    if bot_username:
+        row.append({"text": "📞 Get Number", "url": f"https://t.me/{bot_username}?start=menu", "style": "primary"})
+    if not row:
+        return None
+    return {"inline_keyboard": [row]}
+
+
+def user_otp_inline_keyboard(otp: str | None) -> dict[str, Any] | None:
+    if not otp:
+        return None
+    return {"inline_keyboard": [[{"text": otp, "copy_text": {"text": otp}, "style": "success"}]]}
+
+
+def live_traffic_keyboard() -> dict[str, Any]:
+    return {
+        "keyboard": [
+            [
+                {"text": "Facebook", "style": "primary"},
+                {"text": "Instagram", "style": "primary"},
+                {"text": "Imo", "style": "primary"},
+            ],
+            [
+                {"text": "Discord", "style": "primary"},
+                {"text": "TikTok", "style": "primary"},
+                {"text": "PayPal", "style": "primary"},
+            ],
+            [
+                {"text": "All Services", "style": "success"},
+                {"text": "Back to Menu", "style": "danger"},
+            ],
+        ],
+        "resize_keyboard": True,
+    }
+
+
+def admin_panel_keyboard(
+    maintenance_on: bool = False,
+    otp_group_on: bool = True,
+) -> dict[str, Any]:
+    maint_btn = (
+        {"text": "Maintenance: ON", "style": "danger"}
+        if maintenance_on
+        else {"text": "Maintenance: OFF", "style": "success"}
+    )
+    group_btn = (
+        {"text": "OTP Group: ON", "style": "success"}
+        if otp_group_on
+        else {"text": "OTP Group: OFF", "style": "danger"}
+    )
+    return {
+        "keyboard": [
+            [{"text": "Stats", "style": "primary"}, {"text": "Users List", "style": "primary"}],
+            [{"text": "Top Users", "style": "primary"}, {"text": "All User IDs", "style": "primary"}],
+            [{"text": "Send Message", "style": "success"}, {"text": "Logs", "style": "primary"}],
+            [{"text": "Access List", "style": "primary"}, {"text": "Recent SMS", "style": "primary"}],
+            [{"text": "Live Traffic", "style": "primary"}, {"text": "MK Whoami", "style": "primary"}],
+            [{"text": "Active Orders", "style": "primary"}, {"text": "User Lookup", "style": "primary"}],
+            [{"text": "Set Limit", "style": "success"}, {"text": "Broadcast", "style": "success"}],
+            [{"text": "Ban / Unban", "style": "danger"}, {"text": "Hide / Show", "style": "primary"}],
+            [{"text": "Delete Range", "style": "danger"}, {"text": "Backup DB", "style": "primary"}],
+            [{"text": "Full Report", "style": "primary"}, {"text": "Reset Used", "style": "danger"}],
+            [{"text": "Clear Available", "style": "danger"}, group_btn],
+            [maint_btn, {"text": "Restart Bot", "style": "danger"}],
+            [{"text": "Back to Menu", "style": "danger"}],
+        ],
+        "resize_keyboard": True,
+    }
+
+
+def cancel_keyboard() -> dict[str, Any]:
+    return {
+        "keyboard": [[{"text": "Cancel", "style": "danger"}]],
+        "resize_keyboard": True,
+    }
+
+
+class TelegramBotHandler:
+    """Handles Telegram updates with ReplyKeyboard menus for users and admins."""
+
+    def __init__(self, db: BotDatabase, client: httpx.AsyncClient) -> None:
+        self.db = db
+        self.client = client
+        self.mk = MKNetworkClient(client)
+        self.token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+        self.admin_ids = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
+        self.support_contact = os.getenv("SUPPORT_CONTACT", "@YourSupportUsername").strip()
+        self.otp_group_url = os.getenv("OTP_GROUP_URL", "").strip()
+        self.force_join_chat_id = (
+            os.getenv("FORCE_JOIN_CHAT_ID", "").strip()
+            or os.getenv("TELEGRAM_LOG_CHAT_ID", "").strip()
+        )
+        self.force_join_enabled = os.getenv("FORCE_JOIN_ENABLED", "true").strip().lower() in ("1", "true", "yes")
+        self.bot_username = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
+        self.mk_api_key = os.getenv("MK_API_KEY", "").strip()
+        self.mk_api_base = os.getenv("MK_API_BASE_URL", "https://mknetworkbd.com/api/v3/public").strip().rstrip("/")
+        self._user_state: dict[int, str] = {}
+        self._user_service: dict[int, str] = {}
+        self._admin_hide_service: dict[int, str] = {}
+        self._user_cc_removed: dict[int, bool] = {}
+        self._last_num_action: dict[int, float] = {}
+        self._started_at: float = time.monotonic()
+        self._dm_target: dict[int, int] = {}
+        self._flood_tracker: dict[int, list[float]] = {}
+        self._traffic_tasks: dict[int, asyncio.Task[None]] = {}
+        # Maps (admin_chat_id, forwarded_msg_id) -> target_user_id for direct replies
+        self._relay_map: dict[tuple[int, int], int] = {}
+
+    async def tg_call(self, method: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+        if not self.token:
+            return None
+        url = f"https://api.telegram.org/bot{self.token}/{method}"
+        try:
+            resp = await self.client.post(url, json=payload, timeout=35.0)
+            data = resp.json()
+            if not data.get("ok"):
+                logger.error("Telegram %s failed: %s", method, data)
+            return data
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.error("Telegram %s error: %s", method, exc)
+            return None
+
+    async def send_message(
+        self,
+        chat_id: int | str,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+        message_thread_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if message_thread_id is not None:
+            payload["message_thread_id"] = message_thread_id
+        return await self.tg_call("sendMessage", payload)
+
+    async def edit_message_text(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        return await self.tg_call("editMessageText", payload)
+
+    async def edit_message_reply_markup(
+        self,
+        chat_id: int | str,
+        message_id: int,
+        reply_markup: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        return await self.tg_call(
+            "editMessageReplyMarkup",
+            {
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "reply_markup": reply_markup,
+            },
+        )
+
+    async def answer_callback(self, callback_id: str, text: str = "", show_alert: bool = False) -> None:
+        await self.tg_call(
+            "answerCallbackQuery",
+            {"callback_query_id": callback_id, "text": text, "show_alert": show_alert},
+        )
+
+    async def send_document(self, chat_id: int | str, file_path: str, caption: str = "") -> bool:
+        if not self.token or not os.path.exists(file_path):
+            return False
+        url = f"https://api.telegram.org/bot{self.token}/sendDocument"
+        try:
+            with open(file_path, "rb") as fh:
+                resp = await self.client.post(
+                    url,
+                    data={"chat_id": str(chat_id), "caption": caption},
+                    files={"document": (os.path.basename(file_path), fh)},
+                    timeout=30.0,
+                )
+            data = resp.json()
+            return bool(data.get("ok"))
+        except Exception as exc:
+            logger.error("sendDocument failed: %s", exc)
+            return False
+
+    async def _is_group_member(self, user_id: int) -> bool:
+        """Check if user_id is a member of the configured OTP group/channel."""
+        if not self.force_join_enabled or not self.force_join_chat_id:
+            return True
+        res = await self.tg_call(
+            "getChatMember",
+            {"chat_id": self.force_join_chat_id, "user_id": user_id},
+        )
+        if not res or not res.get("ok"):
+            return False
+        member = res.get("result") or {}
+        status = member.get("status")
+        if status in ("member", "administrator", "creator"):
+            return True
+        if status == "restricted":
+            return bool(member.get("is_member"))
+        return False
+
+    async def _send_force_join_prompt(self, chat_id: int | str) -> None:
+        buttons: list[list[dict[str, Any]]] = []
+        if self.otp_group_url.startswith(("http://", "https://")):
+            buttons.append([{"text": "📢 Join OTP Group", "url": self.otp_group_url, "style": "primary"}])
+        buttons.append([{"text": "✅ I Joined / Verify", "callback_data": "verify_join", "style": "success"}])
+        await self.send_message(
+            chat_id,
+            (
+                "🔒 <b>Join Required!</b>\n\n"
+                "Please join our <b>OTP Group</b> first to use this bot.\n"
+                "After joining, tap <b>✅ I Joined / Verify</b> below."
+            ),
+            reply_markup={"inline_keyboard": buttons},
+        )
+    async def _get_hot_ranges(self, service_name: str) -> set[str]:
+        hot: set[str] = set()
+        # Include any ranges currently marked 'excellent' in live dynamic_ranges
+        for row in self.db.get_dynamic_ranges():
+            if row.get("is_active") and "excellent" in str(row.get("health") or "").lower():
+                hot.add(str(row["range_code"]))
+        if not self.mk.is_configured:
+            return hot
+        q_val = service_name if service_name != "All Platforms" else None
+        try:
+            radar_data = await self.mk.radar(q=q_val, limit=100, charts=False)
+            for it in self._extract_items(radar_data):
+                rng = str(it.get("range") or it.get("range_code") or "").strip()
+                cty = str(it.get("country") or "").strip().lower()
+                if rng:
+                    hot.add(rng)
+                if cty:
+                    hot.add(cty)
+        except MKNetworkError:
+            pass
+        return hot
+
+    def _check_cooldown(self, user_id: int, seconds: float = 4.0) -> float:
+        now = time.monotonic()
+        last = self._last_num_action.get(user_id, 0.0)
+        rem = seconds - (now - last)
+        if rem > 0:
+            return rem
+        self._last_num_action[user_id] = now
+        return 0.0
+
+    def _is_flooding(self, user_id: int, limit: int = 20, window: float = 60.0) -> bool:
+        """Hard anti-flood protection: max `limit` actions per `window` seconds per user."""
+        now = time.monotonic()
+        recent = [t for t in self._flood_tracker.get(user_id, []) if now - t < window]
+        if len(recent) >= limit:
+            self._flood_tracker[user_id] = recent
+            return True
+        recent.append(now)
+        self._flood_tracker[user_id] = recent
+        return False
+        task = self._traffic_tasks.pop(user_id, None)
+        if task and not task.done():
+            task.cancel()
+
+    def _stop_traffic_task(self, user_id: int) -> None:
+        task = self._traffic_tasks.pop(user_id, None)
+        if task and not task.done():
+            task.cancel()
+
+    async def run_polling(self, stop_event: asyncio.Event) -> None:
+        if not self.token:
+            logger.warning("TELEGRAM_BOT_TOKEN not set; bot polling disabled.")
+            return
+
+        if not self.bot_username:
+            me = await self.tg_call("getMe", {})
+            if me and me.get("ok"):
+                self.bot_username = str((me.get("result") or {}).get("username") or "")
+                logger.info("Detected bot username: @%s", self.bot_username)
+
+        # Ensure no stale webhook blocks getUpdates polling (prevents 409 Conflict)
+        await self.tg_call("deleteWebhook", {"drop_pending_updates": False})
+
+        logger.info("Starting Telegram bot polling loop...")
+        offset = 0
+        sem = asyncio.Semaphore(30)
+
+        async def _dispatch(upd: dict[str, Any]) -> None:
+            async with sem:
+                try:
+                    await self.handle_update(upd)
+                except Exception as exc:
+                    logger.exception("Error handling Telegram update: %s", exc)
+
+        while not stop_event.is_set():
+            data = await self.tg_call(
+                "getUpdates",
+                {
+                    "offset": offset,
+                    "timeout": 25,
+                    "allowed_updates": ["message", "callback_query"],
+                },
+            )
+            if not data or not data.get("ok"):
+                if data and data.get("error_code") == 409:
+                    logger.warning("409 Conflict on getUpdates (another instance running?); backing off 5s")
+                    await asyncio.sleep(5)
+                else:
+                    await asyncio.sleep(2)
+                continue
+
+            for update in data.get("result", []):
+                offset = max(offset, update["update_id"] + 1)
+                asyncio.create_task(_dispatch(update))
+
+    def _is_admin(self, user_id: int) -> bool:
+        return bool(self.admin_ids) and user_id in self.admin_ids
+
+    def _is_maintenance(self) -> bool:
+        return self.db.get_setting("maintenance_mode", "off") == "on"
+
+    def _is_otp_group_enabled(self) -> bool:
+        return self.db.get_setting("otp_group_enabled", "on") != "off"
+
+    def _admin_kb(self) -> dict[str, Any]:
+        return admin_panel_keyboard(self._is_maintenance(), self._is_otp_group_enabled())
+
+    async def _notify_admins(self, text: str) -> list[tuple[int, int]]:
+        sent_refs: list[tuple[int, int]] = []
+        for aid in self.admin_ids:
+            res = await self.send_message(aid, text)
+            msg_id = (res or {}).get("result", {}).get("message_id")
+            if msg_id:
+                sent_refs.append((aid, int(msg_id)))
+        return sent_refs
+
+    async def handle_update(self, update: dict[str, Any]) -> None:
+        if "callback_query" in update:
+            await self._handle_callback(update["callback_query"])
+            return
+
+        message = update.get("message")
+        if not message:
+            return
+
+        chat_id = message["chat"]["id"]
+        user = message.get("from") or {}
+        user_id = int(user.get("id", chat_id))
+        full_name = " ".join(
+            p for p in [user.get("first_name", ""), user.get("last_name", "")] if p
+        ).strip() or "User"
+        username = user.get("username")
+        text = (message.get("text") or "").strip()
+        if not text:
+            return
+
+        is_new_user = self.db.upsert_user(user_id, full_name, username)
+        is_admin = self._is_admin(user_id)
+        self.db.log_action(user_id, full_name, username, text[:80])
+
+        if is_new_user and not is_admin and self.admin_ids:
+            uname_str = f"@{html.escape(username)}" if username else "no username"
+            started_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            await self._notify_admins(
+                f"🆕 <b>New User Started Bot</b>\n"
+                f"• <b>Name:</b> {html.escape(full_name)} ({uname_str})\n"
+                f"• <b>ID:</b> <code>{user_id}</code>\n"
+                f"• <b>Time:</b> <code>{started_at}</code>"
+            )
+
+        if not is_admin:
+            if self.db.is_user_banned(user_id):
+                await self.send_message(chat_id, "⛔ You have been banned from using this bot.")
+                return
+            if self._is_flooding(user_id):
+                return
+            if self._is_maintenance():
+                await self.send_message(
+                    chat_id,
+                    "🚧 <b>Bot is under maintenance.</b>\nPlease try again later.",
+                )
+                return
+            if not text.startswith("/myid") and not await self._is_group_member(user_id):
+                await self._send_force_join_prompt(chat_id)
+                return
+
+        # Admin replying directly to a forwarded user message
+        reply_to = message.get("reply_to_message")
+        if is_admin and reply_to:
+            target_uid = self._relay_map.get((int(chat_id), int(reply_to.get("message_id", 0))))
+            if target_uid:
+                ok = await self.send_message(
+                    target_uid,
+                    f"💬 <b>Admin Reply:</b>\n\n{html.escape(text)}",
+                )
+                status_msg = (
+                    f"✅ Reply sent to <code>{target_uid}</code>."
+                    if ok
+                    else f"❌ Failed to send reply to <code>{target_uid}</code>."
+                )
+                await self.send_message(chat_id, status_msg)
+                return
+
+        # Stop any active live-traffic auto-updater when user navigates elsewhere
+        if text not in _TRAFFIC_SERVICES and text not in ("Live Traffic", "/traffic", "All Services"):
+            self._stop_traffic_task(user_id)
+
+        # Global navigation / cancel
+        if text == "Cancel":
+            prev_state = self._user_state.pop(user_id, None)
+            self._stop_traffic_task(user_id)
+            if is_admin and prev_state in (
+                "awaiting_numbers",
+                "awaiting_broadcast",
+                "awaiting_ban_id",
+                "awaiting_set_limit",
+                "awaiting_user_lookup",
+                "awaiting_dm_target",
+                "awaiting_dm_text",
+                "awaiting_delete_range",
+                "admin_hide_pick_service",
+                "admin_hide_toggle_country",
+            ):
+                await self.send_message(
+                    chat_id,
+                    "⚙️ <b>Admin Panel</b>\nCancelled.",
+                    reply_markup=self._admin_kb(),
+                )
+                return
+            if prev_state == "choosing_service_country":
+                self._user_state[user_id] = "choosing_service"
+                await self.send_message(
+                    chat_id,
+                    "📱 <b>Select a Service:</b>",
+                    reply_markup=service_select_keyboard(self.db.get_hidden_services()),
+                )
+                return
+            await self.send_message(
+                chat_id,
+                "🏠 <b>Main Menu</b>",
+                reply_markup=user_menu_keyboard(is_admin=is_admin),
+            )
+            return
+
+        if text.startswith("/start") or text == "Back to Menu":
+            self._user_state.pop(user_id, None)
+            await self.send_message(
+                chat_id,
+                (
+                    f"👋 <b>Welcome, {html.escape(full_name)}!</b>\n\n"
+                    "Select an option from the menu below:"
+                ),
+                reply_markup=user_menu_keyboard(is_admin=is_admin),
+            )
+            return
+
+        if text.startswith("/myid"):
+            await self.send_message(
+                chat_id,
+                f"Your Telegram User ID: <code>{user_id}</code>",
+                reply_markup=user_menu_keyboard(is_admin=is_admin),
+            )
+            return
+
+        # Multi-step state handling
+        state = self._user_state.get(user_id)
+        if state == "awaiting_numbers" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_bulk_add(chat_id, text, reply_markup=admin_panel_keyboard(self._is_maintenance()))
+            return
+
+        if state == "awaiting_user_numbers":
+            self._user_state.pop(user_id, None)
+            await self._process_bulk_add(chat_id, text, reply_markup=user_menu_keyboard(is_admin=is_admin))
+            return
+
+        if state == "awaiting_broadcast" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_broadcast(chat_id, text)
+            return
+
+        if state == "awaiting_ban_id" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_ban_toggle(chat_id, text)
+            return
+
+        if state == "awaiting_set_limit" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_set_limit(chat_id, text)
+            return
+
+        if state == "awaiting_user_lookup" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_user_lookup(chat_id, text)
+            return
+
+        if state == "awaiting_dm_target" and is_admin:
+            if not text.lstrip("-").isdigit():
+                await self.send_message(
+                    chat_id,
+                    "⚠️ Invalid User ID. Send a numeric User ID (e.g. <code>123456789</code>) or tap <b>Cancel</b>:",
+                    reply_markup=cancel_keyboard(),
+                )
+                return
+            self._dm_target[user_id] = int(text)
+            self._user_state[user_id] = "awaiting_dm_text"
+            await self.send_message(
+                chat_id,
+                f"✉️ Now send the message for user <code>{text}</code>:",
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if state == "awaiting_dm_text" and is_admin:
+            self._user_state.pop(user_id, None)
+            target_uid = self._dm_target.pop(user_id, 0)
+            if target_uid:
+                ok = await self.send_message(
+                    target_uid,
+                    f"💬 <b>Message from Admin:</b>\n\n{html.escape(text)}",
+                )
+                await self.send_message(
+                    chat_id,
+                    f"✅ Message sent to <code>{target_uid}</code>." if ok else f"❌ Failed to send to <code>{target_uid}</code>.",
+                    reply_markup=self._admin_kb(),
+                )
+            return
+
+        if state == "awaiting_delete_range" and is_admin:
+            self._user_state.pop(user_id, None)
+            deleted = self.db.delete_range(text)
+            await self.send_message(
+                chat_id,
+                f"🗑 Deleted <b>{deleted}</b> numbers from range <b>{html.escape(text)}</b>.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        if state == "awaiting_support_msg":
+            self._user_state.pop(user_id, None)
+            if self.admin_ids:
+                uname_str = f"@{html.escape(username)}" if username else "no username"
+                refs = await self._notify_admins(
+                    f"💬 <b>Support Message</b>\n"
+                    f"👤 {html.escape(full_name)} ({uname_str})\n"
+                    f"🆔 <code>{user_id}</code>\n\n"
+                    f"{html.escape(text)}\n\n"
+                    f"<i>↩️ Reply to this message to answer the user.</i>"
+                )
+                for aid, mid in refs:
+                    self._relay_map[(aid, mid)] = user_id
+                await self.send_message(
+                    chat_id,
+                    "✅ Your message has been sent to Admin. You will receive a reply here soon.",
+                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                )
+            else:
+                await self.send_message(
+                    chat_id,
+                    "⚠️ Support is currently unavailable.",
+                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                )
+            return
+
+        if state == "choosing_range":
+            match = _RANGE_BTN_PATTERN.match(text)
+            raw_hint = match.group(1).strip() if match else text
+            catalog_match = find_country_by_label(raw_hint)
+            range_name = catalog_match.range_code if catalog_match else raw_hint
+            self._user_state.pop(user_id, None)
+            await self._assign_and_reply(chat_id, user_id, range_name=range_name)
+            return
+
+        if text == "Back to Admin" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self.send_message(
+                chat_id,
+                "⚙️ <b>Admin Panel</b>\nChoose an action:",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        if state == "admin_hide_pick_service" and is_admin:
+            if text in _PICK_SERVICES:
+                self._admin_hide_service[user_id] = text
+                self._user_state[user_id] = "admin_hide_toggle_country"
+                hidden_ranges = self.db.get_hidden_ranges()
+                svc_hidden = text in self.db.get_hidden_services()
+                dyn_rows = self.db.get_dynamic_ranges()
+                await self.send_message(
+                    chat_id,
+                    (
+                        f"👁 <b>Manage Visibility — {html.escape(text)}</b>\n\n"
+                        "✅ = Visible | 🚫 = Hidden\n"
+                        "Tap any country to hide/show in real time:"
+                    ),
+                    reply_markup=admin_hide_countries_keyboard(text, hidden_ranges, svc_hidden, dyn_rows),
+                )
+                return
+
+        if state == "admin_hide_toggle_country" and is_admin:
+            svc = self._admin_hide_service.get(user_id) or "Facebook"
+            dyn_rows = self.db.get_dynamic_ranges()
+            if text == f"Hide All ({svc})":
+                codes = [c.range_code for c in get_countries_for_service(svc, dynamic_rows=dyn_rows)]
+                self.db.set_ranges_hidden(codes, True)
+                await self.send_message(
+                    chat_id,
+                    f"🚫 Hidden all <b>{len(codes)}</b> countries for <b>{html.escape(svc)}</b>.",
+                    reply_markup=admin_hide_countries_keyboard(
+                        svc, self.db.get_hidden_ranges(), svc in self.db.get_hidden_services(), dyn_rows
+                    ),
+                )
+                return
+            if text == f"Show All ({svc})":
+                codes = [c.range_code for c in get_countries_for_service(svc, dynamic_rows=dyn_rows)]
+                self.db.set_ranges_hidden(codes, False)
+                await self.send_message(
+                    chat_id,
+                    f"✅ Shown all <b>{len(codes)}</b> countries for <b>{html.escape(svc)}</b>.",
+                    reply_markup=admin_hide_countries_keyboard(
+                        svc, self.db.get_hidden_ranges(), svc in self.db.get_hidden_services(), dyn_rows
+                    ),
+                )
+                return
+            if text in (f"Hide Service ({svc})", f"Show Service ({svc})"):
+                now_hidden = self.db.toggle_hidden_service(svc)
+                status = "HIDDEN 🚫" if now_hidden else "VISIBLE ✅"
+                await self.send_message(
+                    chat_id,
+                    f"Service <b>{html.escape(svc)}</b> is now <b>{status}</b>.",
+                    reply_markup=admin_hide_countries_keyboard(
+                        svc, self.db.get_hidden_ranges(), now_hidden, dyn_rows
+                    ),
+                )
+                return
+            m = _HIDE_BTN_PATTERN.match(text)
+            if m:
+                code = m.group(1).strip()
+                now_hidden = self.db.toggle_hidden_range(code)
+                status = "HIDDEN 🚫" if now_hidden else "VISIBLE ✅"
+                await self.send_message(
+                    chat_id,
+                    f"Range <code>{html.escape(code)}</code> is now <b>{status}</b>.",
+                    reply_markup=admin_hide_countries_keyboard(
+                        svc, self.db.get_hidden_ranges(), svc in self.db.get_hidden_services(), dyn_rows
+                    ),
+                )
+                return
+
+        if state == "choosing_service":
+            hidden_services = self.db.get_hidden_services()
+            if text in _PICK_SERVICES and text not in hidden_services:
+                hidden_ranges = self.db.get_hidden_ranges()
+                dyn_rows = self.db.get_dynamic_ranges()
+                visible = [
+                    c for c in get_countries_for_service(text, dynamic_rows=dyn_rows)
+                    if c.range_code not in hidden_ranges
+                ]
+                if not visible:
+                    await self.send_message(
+                        chat_id,
+                        f"⚠️ No countries are currently available for <b>{html.escape(text)}</b>.",
+                        reply_markup=service_select_keyboard(hidden_services),
+                    )
+                    return
+                self._user_service[user_id] = text
+                self._user_state[user_id] = "choosing_service_country"
+                hot_ranges = await self._get_hot_ranges(text)
+                await self.send_message(
+                    chat_id,
+                    (
+                        f"🌍 <b>{html.escape(text)} — Select a Country:</b>\n"
+                        "<i>🔥 = Active live OTPs / Excellent right now</i>"
+                    ),
+                    reply_markup=service_countries_keyboard(text, hidden_ranges, hot_ranges, dyn_rows),
+                )
+                return
+
+        if state == "choosing_service_country":
+            svc = self._user_service.get(user_id) or "All Platforms"
+            hidden_ranges = self.db.get_hidden_ranges()
+            dyn_rows = self.db.get_dynamic_ranges()
+            country_item = find_country_by_label(text, dynamic_rows=dyn_rows)
+            if country_item and country_item.range_code not in hidden_ranges:
+                self._user_state.pop(user_id, None)
+                await self._assign_and_reply(
+                    chat_id,
+                    user_id,
+                    range_name=country_item.range_code,
+                    service_name=svc,
+                    changed=True,
+                )
+                return
+            await self.send_message(
+                chat_id,
+                "⚠️ That country is unavailable or hidden. Please choose from the buttons below:",
+                reply_markup=service_countries_keyboard(svc, hidden_ranges, dynamic_rows=dyn_rows),
+            )
+            return
+
+        if state == "viewing_traffic":
+            if text == "All Services":
+                await self._send_live_traffic(chat_id, user_id)
+                return
+            if text in _TRAFFIC_SERVICES:
+                await self._send_live_traffic(chat_id, user_id, service_filter=text)
+                return
+
+        # User Menu actions
+        if text in ("Get Number", "/number"):
+            hidden_services = self.db.get_hidden_services()
+            self._user_state[user_id] = "choosing_service"
+            await self.send_message(
+                chat_id,
+                "📱 <b>Select a Service:</b>\nChoose which service you want to receive OTP for:",
+                reply_markup=service_select_keyboard(hidden_services),
+            )
+            return
+
+        if text in ("Custom Country", "/custom"):
+            self._user_state.pop(user_id, None)
+            await self._send_ranges_keyboard(chat_id, user_id, is_admin=is_admin)
+            return
+
+        if text in ("Live Traffic", "/traffic"):
+            await self._send_live_traffic(chat_id, user_id)
+            return
+
+        if text == "Add Number":
+            self._user_state[user_id] = "awaiting_user_numbers"
+            await self.send_message(
+                chat_id,
+                (
+                    "📥 <b>Send numbers to add</b>\n\n"
+                    "Format (one per line or space-separated):\n"
+                    "<code>258840000001|MOZAMBIQUE 2950</code>\n"
+                    "or simply:\n"
+                    "<code>258840000001 258840000002</code>"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text in ("My Profile", "/profile"):
+            self._user_state.pop(user_id, None)
+            await self._send_profile(chat_id, user_id, full_name, username, is_admin=is_admin)
+            return
+
+        if text in ("Support", "/support"):
+            self._user_state[user_id] = "awaiting_support_msg"
+            await self.send_message(
+                chat_id,
+                (
+                    "💬 <b>Support</b>\n\n"
+                    "Write your message below — it will be sent directly to the Admin:"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        # Number sub-menu actions (fallback text commands)
+        if text in ("Check SMS", "/sms"):
+            await self._send_latest_sms(chat_id, user_id, is_admin=is_admin)
+            return
+
+        if text in ("Change Number", "/change"):
+            current = self.db.get_user_number(user_id)
+            svc = self._user_service.get(user_id)
+            rng = current["range_name"] if current else None
+            await self._assign_and_reply(chat_id, user_id, range_name=rng, service_name=svc, changed=True)
+            return
+
+        if text in ("Release Number", "/release"):
+            released = self.db.release_user_number(user_id)
+            msg = (
+                f"✅ Number <code>{html.escape(released)}</code> released."
+                if released
+                else "ℹ️ You don't have an active number right now."
+            )
+            await self.send_message(chat_id, msg, reply_markup=user_menu_keyboard(is_admin=is_admin))
+            return
+
+        # Admin Panel actions
+        if text in ("Admin Panel", "/admin"):
+            self._user_state.pop(user_id, None)
+            if not is_admin:
+                await self.send_message(
+                    chat_id,
+                    "⛔ Admin only.",
+                    reply_markup=user_menu_keyboard(is_admin=False),
+                )
+                return
+            await self.send_message(
+                chat_id,
+                "⚙️ <b>Admin Panel</b>\nChoose an action:",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        if text.startswith("/reply ") and is_admin:
+            parts = text.split(maxsplit=2)
+            if len(parts) < 3 or not parts[1].lstrip("-").isdigit():
+                await self.send_message(chat_id, "Usage: <code>/reply &lt;user_id&gt; &lt;message&gt;</code>")
+                return
+            target_uid = int(parts[1])
+            ok = await self.send_message(target_uid, f"💬 <b>Admin Reply:</b>\n\n{html.escape(parts[2])}")
+            await self.send_message(
+                chat_id,
+                f"✅ Reply sent to <code>{target_uid}</code>." if ok else f"❌ Failed to send to <code>{target_uid}</code>.",
+            )
+            return
+
+        if text == "Add Numbers" and is_admin:
+            self._user_state[user_id] = "awaiting_numbers"
+            await self.send_message(
+                chat_id,
+                (
+                    "📥 <b>Send numbers to add</b>\n\n"
+                    "Format (one per line or space-separated):\n"
+                    "<code>258840000001|MOZAMBIQUE 2950</code>\n"
+                    "or simply:\n"
+                    "<code>258840000001 258840000002</code>"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text.startswith("/addnumbers") and is_admin:
+            body = text.partition(" ")[2].strip()
+            if not body:
+                self._user_state[user_id] = "awaiting_numbers"
+                await self.send_message(
+                    chat_id,
+                    "📥 Send numbers (e.g. <code>258840000001|MOZAMBIQUE 2950</code>):",
+                    reply_markup=cancel_keyboard(),
+                )
+            else:
+                await self._process_bulk_add(chat_id, body, reply_markup=admin_panel_keyboard(self._is_maintenance()))
+            return
+
+        if text in ("Sync API", "/sync") and is_admin:
+            await self._handle_sync(chat_id)
+            return
+
+        if text in ("Stats", "/stats") and is_admin:
+            await self._handle_stats(chat_id)
+            return
+
+        if text == "Users List" and is_admin:
+            await self._handle_users_list(chat_id)
+            return
+
+        if text == "Country Stock" and is_admin:
+            await self._handle_country_stock(chat_id)
+            return
+
+        if text == "Access List" and is_admin:
+            await self._send_mk_access_list(chat_id, user_id)
+            return
+
+        if text == "Logs" and is_admin:
+            await self._send_logs(chat_id, user_id)
+            return
+
+        if text == "Delete Range" and is_admin:
+            await self._handle_delete_range_prompt(chat_id, user_id)
+            return
+
+        if text == "Recent SMS" and is_admin:
+            await self._handle_recent_sms(chat_id)
+            return
+
+        if text == "Broadcast" and is_admin:
+            self._user_state[user_id] = "awaiting_broadcast"
+            await self.send_message(
+                chat_id,
+                "📢 <b>Send the message you want to broadcast to all users:</b>",
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text == "Ban / Unban" and is_admin:
+            self._user_state[user_id] = "awaiting_ban_id"
+            await self.send_message(
+                chat_id,
+                "🚫 <b>Send User ID to Ban/Unban:</b>\n(Example: <code>123456789</code>)",
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text == "Set Limit" and is_admin:
+            self._user_state[user_id] = "awaiting_set_limit"
+            await self.send_message(
+                chat_id,
+                (
+                    "🔢 <b>Set User Number Limit (1–15)</b>\n\n"
+                    "Send <code>User_ID Limit</code>:\n"
+                    "Example: <code>123456789 5</code>"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text == "Hide / Show" and is_admin:
+            self._user_state[user_id] = "admin_hide_pick_service"
+            await self.send_message(
+                chat_id,
+                "👁 <b>Hide / Show Countries & Services</b>\nSelect a service to manage:",
+                reply_markup=service_select_keyboard(None),
+            )
+            return
+
+        if text in ("Maintenance: ON", "Maintenance: OFF") and is_admin:
+            new_mode = "off" if self._is_maintenance() else "on"
+            self.db.set_setting("maintenance_mode", new_mode)
+            await self.send_message(
+                chat_id,
+                f"🛠 Maintenance Mode is now <b>{new_mode.upper()}</b>.",
+                reply_markup=admin_panel_keyboard(new_mode == "on"),
+            )
+            return
+
+        if text == "Backup DB" and is_admin:
+            stats = self.db.get_stats()
+            caption = (
+                f"💾 MK Bot DB Backup | Users: {stats['total_users']} | SMS: {stats['total_messages']}"
+            )
+            ok = await self.send_document(chat_id, self.db.db_path, caption=caption)
+            if not ok:
+                await self.send_message(
+                    chat_id,
+                    "❌ Failed to export database file.",
+                    reply_markup=admin_panel_keyboard(self._is_maintenance()),
+                )
+            return
+
+        if text == "Full Report" and is_admin:
+            await self.send_full_report(reason="Manual Report", target_chat_ids=[int(chat_id)])
+            return
+
+        if text == "MK Whoami" and is_admin:
+            await self._handle_mk_whoami(chat_id)
+            return
+
+        if text == "Active Orders" and is_admin:
+            await self._handle_active_orders(chat_id)
+            return
+
+        if text == "Top Users" and is_admin:
+            await self._handle_top_users(chat_id)
+            return
+
+        if text == "User Lookup" and is_admin:
+            self._user_state[user_id] = "awaiting_user_lookup"
+            await self.send_message(
+                chat_id,
+                "🔍 <b>User Lookup</b>\n\nSend <code>User_ID</code> or <code>@username</code>:",
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text == "All User IDs" and is_admin:
+            await self._handle_all_user_ids(chat_id)
+            return
+
+        if text == "Send Message" and is_admin:
+            self._user_state[user_id] = "awaiting_dm_target"
+            await self.send_message(
+                chat_id,
+                "✉️ <b>Send Message to User</b>\n\nSend the <code>User_ID</code> you want to message:",
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text in ("OTP Group: ON", "OTP Group: OFF") and is_admin:
+            new_val = "off" if self._is_otp_group_enabled() else "on"
+            self.db.set_setting("otp_group_enabled", new_val)
+            await self.send_message(
+                chat_id,
+                f"📢 OTP Group forwarding is now <b>{new_val.upper()}</b>.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        if text == "Restart Bot" and is_admin:
+            await self.send_message(
+                chat_id,
+                "🔄 <b>Restarting bot...</b> Back online in ~5 seconds.",
+                reply_markup=self._admin_kb(),
+            )
+            signal.raise_signal(signal.SIGINT)
+            return
+
+        if text == "Reset Used" and is_admin:
+            count = self.db.reset_used_numbers()
+            await self.send_message(
+                chat_id,
+                f"♻️ Reset <b>{count}</b> used numbers back to available.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        if text == "Clear Available" and is_admin:
+            count = self.db.clear_available_numbers()
+            await self.send_message(
+                chat_id,
+                f"🗑 Removed <b>{count}</b> unused available numbers from pool.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        # Any other free-text message from a non-admin user -> relay to admins for reply
+        if not is_admin and self.admin_ids:
+            uname_str = f"@{html.escape(username)}" if username else "no username"
+            refs = await self._notify_admins(
+                f"💬 <b>Message from User</b>\n"
+                f"👤 {html.escape(full_name)} ({uname_str})\n"
+                f"🆔 <code>{user_id}</code>\n\n"
+                f"{html.escape(text)}\n\n"
+                f"<i>↩️ Reply to this message to answer the user.</i>"
+            )
+            for aid, mid in refs:
+                self._relay_map[(aid, mid)] = user_id
+            await self.send_message(
+                chat_id,
+                "✅ Your message has been sent to Support. You will receive a reply here soon.",
+                reply_markup=user_menu_keyboard(is_admin=False),
+            )
+
+    async def _handle_callback(self, cb: dict[str, Any]) -> None:
+        cb_id = cb["id"]
+        user = cb.get("from") or {}
+        user_id = int(user["id"])
+        full_name = " ".join(p for p in [user.get("first_name", ""), user.get("last_name", "")] if p).strip() or "User"
+        username = user.get("username")
+        msg = cb.get("message") or {}
+        chat_id = msg.get("chat", {}).get("id", user_id)
+        message_id = msg.get("message_id")
+        data = cb.get("data") or ""
+        if data and data != "noop":
+            self.db.log_action(user_id, full_name, username, f"[btn] {data}")
+
+        if data == "verify_join":
+            if await self._is_group_member(user_id):
+                await self.answer_callback(cb_id, "✅ Verified!")
+                is_admin = self._is_admin(user_id)
+                await self.send_message(
+                    chat_id,
+                    "✅ <b>Verified!</b> Welcome — choose an option below:",
+                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                )
+            else:
+                await self.answer_callback(cb_id, "❌ Please join the OTP Group first!", show_alert=True)
+            return
+
+        if not self._is_admin(user_id):
+            if self.db.is_user_banned(user_id):
+                await self.answer_callback(cb_id, "⛔ You are banned.", show_alert=True)
+                return
+            if self._is_flooding(user_id):
+                await self.answer_callback(cb_id, "⏳ Slow down!", show_alert=False)
+                return
+            if self._is_maintenance():
+                await self.answer_callback(cb_id, "🚧 Under maintenance.", show_alert=True)
+                return
+            if not await self._is_group_member(user_id):
+                await self.answer_callback(cb_id, "🔒 Join OTP Group first!", show_alert=True)
+                await self._send_force_join_prompt(chat_id)
+                return
+
+        if data == "noop":
+            await self.answer_callback(cb_id)
+            return
+
+        if data == "change_same_range":
+            await self.answer_callback(cb_id)
+            mk_req = self.db.get_latest_mk_request_for_user(user_id)
+            current = self.db.get_user_number(user_id)
+            rng = (mk_req.get("range_code") or mk_req.get("country")) if mk_req else (current["range_name"] if current else None)
+            svc = self._user_service.get(user_id) or (mk_req.get("service_name") if mk_req else None)
+            await self._assign_and_reply(
+                chat_id,
+                user_id,
+                range_name=rng,
+                service_name=svc,
+                changed=True,
+                edit_message_id=int(message_id) if message_id else None,
+            )
+            return
+
+        if data == "toggle_cc":
+            await self.answer_callback(cb_id)
+            mk_req = self.db.get_latest_mk_request_for_user(user_id)
+            current = self.db.get_user_number(user_id)
+            active_num = (mk_req["number"] if mk_req else None) or (current["number"] if current else None)
+            if not active_num or not message_id:
+                return
+            cc_removed = not self._user_cc_removed.get(user_id, False)
+            self._user_cc_removed[user_id] = cc_removed
+            svc = self._user_service.get(user_id) or (mk_req.get("service_name") if mk_req else None) or "Any Service"
+            await self.edit_message_reply_markup(
+                chat_id,
+                int(message_id),
+                number_card_inline_keyboard(
+                    service_name=svc,
+                    full_number=active_num,
+                    cc_removed=cc_removed,
+                    otp_group_url=self.otp_group_url,
+                ),
+            )
+            return
+
+        if data == "back_to_menu":
+            await self.answer_callback(cb_id)
+            self._user_state.pop(user_id, None)
+            is_admin = self._is_admin(user_id)
+            await self.send_message(
+                chat_id,
+                "🏠 <b>Main Menu</b>",
+                reply_markup=user_menu_keyboard(is_admin=is_admin),
+            )
+            return
+
+        await self.answer_callback(cb_id)
+
+    @staticmethod
+    def _extract_items(data: Any) -> list[dict[str, Any]]:
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict)]
+        if isinstance(data, dict):
+            for key in ("items", "results", "ranges", "records", "radar", "data", "list"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    return [x for x in val if isinstance(x, dict)]
+        return []
+
+    async def _pick_mk_range(self, range_hint: str | None, service_name: str | None) -> str | None:
+        """Resolve a range code from user hint, /radar, or /access_list."""
+        if range_hint:
+            cleaned = range_hint.strip()
+            # If user pasted an actual range code like 23276345XXX or 6281234XXX
+            if sum(ch.isdigit() for ch in cleaned) >= 4:
+                return cleaned
+            # Otherwise search /access_list by country/query
+            try:
+                acc = await self.mk.access_list(q=cleaned, limit=50)
+                items = self._extract_items(acc)
+                if not items:
+                    acc = await self.mk.access_list(country=cleaned, limit=50)
+                    items = self._extract_items(acc)
+                for item in items:
+                    rng = item.get("range") or item.get("range_code") or item.get("prefix")
+                    if rng:
+                        return str(rng)
+            except MKNetworkError:
+                pass
+            return cleaned
+
+        # Pick top active range from /radar for the selected service
+        q_val = service_name if (service_name and service_name != "Any Service") else None
+        try:
+            radar_data = await self.mk.radar(q=q_val, limit=100, charts=True)
+            for item in self._extract_items(radar_data):
+                rng = item.get("range") or item.get("range_code") or item.get("prefix")
+                if rng:
+                    return str(rng)
+            # If no match for specific service in /radar, try general /radar
+            if q_val:
+                radar_all = await self.mk.radar(limit=50, charts=False)
+                for item in self._extract_items(radar_all):
+                    rng = item.get("range") or item.get("range_code") or item.get("prefix")
+                    if rng:
+                        return str(rng)
+        except MKNetworkError:
+            pass
+
+        # Fallback to /access_list (prefer health=excellent first)
+        try:
+            acc = await self.mk.access_list(health="excellent", limit=100)
+            items = self._extract_items(acc)
+            if not items:
+                acc = await self.mk.access_list(limit=100)
+                items = self._extract_items(acc)
+            for item in items:
+                rng = item.get("range") or item.get("range_code") or item.get("prefix")
+                if rng:
+                    return str(rng)
+        except MKNetworkError:
+            pass
+        return None
+
+    async def _assign_and_reply(
+        self,
+        chat_id: int,
+        user_id: int,
+        range_name: str | None = None,
+        service_name: str | None = None,
+        changed: bool = False,
+        edit_message_id: int | None = None,
+    ) -> None:
+        is_admin = self._is_admin(user_id)
+        svc = service_name or self._user_service.get(user_id) or "Any Service"
+
+        if self.mk.is_configured:
+            if not is_admin:
+                rem = self._check_cooldown(user_id, seconds=4.0)
+                if rem > 0:
+                    await self.send_message(
+                        chat_id,
+                        f"⏳ Please wait <b>{int(rem) + 1}s</b> before requesting another number.",
+                    )
+                    return
+
+                active_count = self.db.count_user_active_mk_requests(user_id)
+                user_limit = self.db.get_user_number_limit(user_id)
+                if active_count >= user_limit:
+                    await self.send_message(
+                        chat_id,
+                        (
+                            f"⚠️ <b>Number Limit Reached!</b>\n\n"
+                            f"You currently have <b>{active_count}/{user_limit}</b> active number(s) "
+                            "within the 15-minute window.\n"
+                            "Please wait for an active number to expire before taking a new one."
+                        ),
+                        reply_markup=user_menu_keyboard(is_admin=False),
+                    )
+                    return
+
+            if not changed and range_name is None and service_name is None:
+                existing = self.db.get_latest_mk_request_for_user(user_id)
+                if existing:
+                    cc_removed = self._user_cc_removed.get(user_id, False)
+                    _, c_disp = format_country_with_flag(existing["country"])
+                    await self.send_message(
+                        chat_id,
+                        (
+                            f"📱 <b>Service:</b> {html.escape(svc)}\n"
+                            f"🌍 <b>Country:</b> {html.escape(c_disp)}\n"
+                            "⏰ <b>Number validity:</b> 15 minutes. All OTPs received within 15 minutes "
+                            "will be sent to your inbox.\n\n"
+                            "<b>ACTIVE NUMBER</b>"
+                        ),
+                        reply_markup=number_card_inline_keyboard(
+                            service_name=svc,
+                            full_number=existing["number"],
+                            cc_removed=cc_removed,
+                            otp_group_url=self.otp_group_url,
+                        ),
+                    )
+                    return
+
+            target_range = await self._pick_mk_range(range_name, svc)
+            if not target_range:
+                await self.send_message(
+                    chat_id,
+                    "⚠️ No active range found on MK Network right now. Try <b>Custom Country</b> or try again later.",
+                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                )
+                return
+
+            try:
+                res = await self.mk.get_number(target_range)
+            except MKNetworkError as exc:
+                err_msg = (
+                    f"⚠️ MK Error ({exc.status_code}): <code>{html.escape(exc.message)}</code>"
+                    if is_admin
+                    else "⚠️ No numbers available for this country right now. Please try another country."
+                )
+                await self.send_message(
+                    chat_id,
+                    err_msg,
+                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                )
+                return
+
+            req_id = int(res.get("request_id", 0))
+            full_num = str(res.get("full_number") or res.get("number") or "").lstrip("+")
+            country = str(res.get("country") or target_range)
+            expires_at = str(res.get("expires_at") or "")
+            if req_id and full_num:
+                self.db.save_mk_request(
+                    request_id=req_id,
+                    user_id=user_id,
+                    number=full_num,
+                    country=country,
+                    range_code=target_range,
+                    service_name=svc,
+                    expires_at=expires_at,
+                )
+
+            self._user_cc_removed[user_id] = False
+            _, c_disp = format_country_with_flag(country)
+            card_text = (
+                f"📱 <b>Service:</b> {html.escape(svc)}\n"
+                f"🌍 <b>Country:</b> {html.escape(c_disp)}\n"
+                "⏰ <b>Number validity:</b> 15 minutes. All OTPs received within 15 minutes "
+                "will be sent to your inbox.\n\n"
+                "<b>NEW NUMBER</b>"
+            )
+            card_markup = number_card_inline_keyboard(
+                service_name=svc,
+                full_number=full_num,
+                cc_removed=False,
+                otp_group_url=self.otp_group_url,
+            )
+            if edit_message_id:
+                await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
+            else:
+                await self.send_message(chat_id, card_text, reply_markup=card_markup)
+            return
+
+        # Fallback to local DB pool if MK_API_KEY is not set
+        assigned = self.db.assign_number_to_user(
+            user_id,
+            range_name=range_name,
+            service_name=service_name,
+        )
+        if not assigned:
+            await self.send_message(
+                chat_id,
+                "⚠️ No fresh numbers available right now. Please try another country or try again later.",
+                reply_markup=user_menu_keyboard(is_admin=is_admin),
+            )
+            return
+
+        self._user_cc_removed[user_id] = False
+        card_text = (
+            f"📱 <b>Service:</b> {html.escape(svc)}\n"
+            f"🌍 <b>Country:</b> {html.escape(assigned['range_name'])}\n"
+            "⏰ <b>Number validity:</b> 15 minutes. All OTPs received within 15 minutes "
+            "will be sent to your inbox.\n\n"
+            "<b>NEW NUMBER</b>"
+        )
+        card_markup = number_card_inline_keyboard(
+            service_name=svc,
+            full_number=assigned["number"],
+            cc_removed=False,
+            otp_group_url=self.otp_group_url,
+        )
+        if edit_message_id:
+            await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
+        else:
+            await self.send_message(chat_id, card_text, reply_markup=card_markup)
+
+    async def _send_ranges_keyboard(self, chat_id: int, user_id: int, is_admin: bool) -> None:
+        self._user_state[user_id] = "choosing_range"
+        await self.send_message(
+            chat_id,
+            (
+                "🌍 <b>Custom Country</b>\n\n"
+                "Send or paste the country / range name (e.g. <code>INDONESIA 101</code>):"
+            ),
+            reply_markup=cancel_keyboard(),
+        )
+
+    def _render_live_traffic_text(self, service_filter: str | None = None) -> str:
+        traffic = self.db.get_live_traffic(minutes=30, service_filter=service_filter)
+
+        if service_filter:
+            rows = traffic.get("rows", [])
+            if not rows:
+                return (
+                    f"📊 <b>Live Traffic — {html.escape(service_filter)} (Last 30 min)</b>\n\n"
+                    "No SMS traffic recorded in the last 30 minutes.\n"
+                    "<i>Auto-updating every 1s...</i>"
+                )
+
+            lines = [f"🔥 <b>Top Countries for {html.escape(service_filter)} (Last 30 min)</b>\n"]
+            for idx, r in enumerate(rows, start=1):
+                lines.append(
+                    f"{idx}. <b>{html.escape(r['range_name'])}</b> — "
+                    f"<b>{r['sms_count']}</b> SMS (Available: {r['available_numbers']})"
+                )
+            lines.append("\n<i>⚡ Live: auto-updates every 1s</i>")
+            return "\n".join(lines)
+
+        services = traffic.get("services", [])
+        if not services:
+            return (
+                "📊 <b>Live Traffic (Last 30 min)</b>\n\n"
+                "No incoming SMS traffic in the last 30 minutes. Once OTPs arrive, "
+                "all active services and their top countries will appear here!\n"
+                "<i>⚡ Live: auto-updates every 1s</i>"
+            )
+
+        lines = ["📊 <b>Live Traffic — All Services (Last 30 min)</b>"]
+        for svc in services:
+            lines.append(f"\n🔥 <b>{html.escape(svc['source'])}</b> ({svc['sms_count']} SMS)")
+            for idx, rng in enumerate(svc["top_ranges"], start=1):
+                lines.append(
+                    f"   {idx}. {html.escape(rng['range_name'])} — "
+                    f"<b>{rng['sms_count']}</b> SMS (Avail: {rng['available_numbers']})"
+                )
+        lines.append("\n<i>⚡ Live: auto-updates every 1s</i>\n👇 Tap a service below:")
+        return "\n".join(lines)
+
+    async def _fetch_live_traffic_text(self, service_filter: str | None = None) -> str:
+        if self.mk.is_configured:
+            try:
+                radar_data = await self.mk.radar(q=service_filter, limit=200, charts=True)
+                items = self._extract_items(radar_data)
+                header_label = (
+                    f"📡 MK RADAR — {html.escape(service_filter.upper())}"
+                    if service_filter
+                    else "📡 MK LIVE RADAR"
+                )
+                header_box = (
+                    "╔══════════════════════╗\n"
+                    f"  <b>{header_label}</b>\n"
+                    "╚══════════════════════╝"
+                )
+                if not items:
+                    return (
+                        f"{header_box}\n\n"
+                        "⏳ No live SMS traffic right now.\n"
+                        "<i>⚡ Auto-updating every 3s...</i>"
+                    )
+
+                grouped: dict[tuple[str, str], int] = {}
+                samples: list[str] = []
+                for it in items:
+                    country = str(it.get("country") or "Unknown")
+                    rng = str(it.get("range") or it.get("range_code") or it.get("range_name") or "-")
+                    cat = find_country_by_label(rng) or find_country_by_label(country)
+                    country_disp = cat.label if cat else country
+                    grouped[(country_disp, rng)] = grouped.get((country_disp, rng), 0) + 1
+                    if len(samples) < 5:
+                        src = str(it.get("sender") or it.get("source") or it.get("service") or "SMS")
+                        num = str(it.get("number") or it.get("masked_number") or "-")
+                        otp = str(it.get("otp_code") or it.get("otp") or "-")
+                        s_flag, _ = format_country_with_flag(country, num)
+                        samples.append(
+                            f"• <b>{html.escape(src)}</b> | {s_flag} <code>{html.escape(num)}</code> | "
+                            f"OTP: <code>{html.escape(otp)}</code>"
+                        )
+
+                top_groups = sorted(grouped.items(), key=lambda x: x[1], reverse=True)[:10]
+                lines = [header_box, "", "🔥 <b>Top Active Countries:</b>"]
+                for idx, ((country_disp, rng), cnt) in enumerate(top_groups, start=1):
+                    lines.append(
+                        f"{idx}. <b>{html.escape(country_disp)}</b> "
+                        f"(<code>{html.escape(rng)}</code>) — <b>{cnt}</b> hits"
+                    )
+
+                if samples:
+                    lines.append("\n📩 <b>Latest Live Hits:</b>")
+                    lines.extend(samples)
+
+                lines.append("\n──────────────────────")
+                lines.append("<i>⚡ Live Radar: auto-updates every 3s</i>")
+                return "\n".join(lines)
+            except MKNetworkError as exc:
+                return f"⚠️ Could not load MK Radar: <code>{html.escape(exc.message)}</code>"
+
+        return self._render_live_traffic_text(service_filter=service_filter)
+
+    async def _live_traffic_updater(
+        self,
+        chat_id: int,
+        user_id: int,
+        message_id: int,
+        service_filter: str | None,
+        initial_text: str,
+    ) -> None:
+        last_text = initial_text
+        while self._user_state.get(user_id) == "viewing_traffic":
+            await asyncio.sleep(3)
+            if self._user_state.get(user_id) != "viewing_traffic":
+                break
+            new_text = await self._fetch_live_traffic_text(service_filter=service_filter)
+            if new_text == last_text:
+                continue
+            res = await self.edit_message_text(chat_id, message_id, new_text)
+            if res and res.get("ok"):
+                last_text = new_text
+            elif res and res.get("error_code") == 429:
+                retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
+                await asyncio.sleep(retry_after)
+
+    async def _send_live_traffic(
+        self,
+        chat_id: int,
+        user_id: int,
+        service_filter: str | None = None,
+    ) -> None:
+        self._stop_traffic_task(user_id)
+        self._user_state[user_id] = "viewing_traffic"
+        text = await self._fetch_live_traffic_text(service_filter=service_filter)
+        res = await self.send_message(chat_id, text, reply_markup=live_traffic_keyboard())
+        msg_id = (res or {}).get("result", {}).get("message_id")
+        if msg_id:
+            self._traffic_tasks[user_id] = asyncio.create_task(
+                self._live_traffic_updater(chat_id, user_id, int(msg_id), service_filter, text)
+            )
+
+    def _render_profile_text(
+        self,
+        user_id: int,
+        full_name: str,
+        username: str | None,
+    ) -> str:
+        uname_str = f"@{html.escape(username)}" if username else "-"
+        active_reqs = self.db.get_user_active_mk_requests(user_id)
+        limit = self.db.get_user_number_limit(user_id)
+        now = int(time.time())
+
+        if active_reqs:
+            latest = active_reqs[0]
+            msgs = self.db.get_messages_for_number(latest["number"], limit=10)
+            flag, c_disp = format_country_with_flag(latest["country"])
+            num_str = f"{flag} <code>+{html.escape(latest['number'])}</code> (<i>{html.escape(c_disp)}</i>)"
+            sms_count = len(msgs)
+        else:
+            current = self.db.get_user_number(user_id)
+            if current:
+                msgs = self.db.get_messages_for_number(current["number"], limit=10)
+                num_str = f"<code>{html.escape(current['number'])}</code> (<i>{html.escape(current['range_name'])}</i>)"
+                sms_count = len(msgs)
+            else:
+                num_str = "None"
+                sms_count = 0
+
+        lines = [
+            "╔══════════════════════╗",
+            "  👤 <b>MY PROFILE</b>",
+            "╚══════════════════════╝",
+            "",
+            f"🪪 <b>Name:</b> {html.escape(full_name)}",
+            f"🔗 <b>Username:</b> {uname_str}",
+            f"🆔 <b>User ID:</b> <code>{user_id}</code>",
+            f"📞 <b>Active Number:</b> {num_str}",
+            f"📩 <b>Recent SMS Count:</b> <code>{sms_count}</code>",
+            f"📊 <b>Active Limit:</b> <code>{len(active_reqs)}/{limit}</code>",
+        ]
+
+        if active_reqs:
+            lines.append("\n⏳ <b>Active Numbers (15m Countdown):</b>")
+            for idx, r in enumerate(active_reqs, start=1):
+                rem_sec = max(0, 900 - (now - int(r["created_at"])))
+                mm, ss = divmod(rem_sec, 60)
+                r_flag, _ = format_country_with_flag(r.get("country", ""), r["number"])
+                lines.append(
+                    f"{idx}. {r_flag} <code>+{html.escape(r['number'])}</code> "
+                    f"({html.escape(r['service_name'])}) — ⏱ <code>{mm:02d}:{ss:02d}</code>"
+                )
+
+        return "\n".join(lines)
+
+    async def _profile_countdown_updater(
+        self,
+        chat_id: int,
+        user_id: int,
+        message_id: int,
+        full_name: str,
+        username: str | None,
+        initial_text: str,
+    ) -> None:
+        last_text = initial_text
+        while self._user_state.get(user_id) == "viewing_profile":
+            await asyncio.sleep(2)
+            if self._user_state.get(user_id) != "viewing_profile":
+                break
+            if not self.db.get_user_active_mk_requests(user_id):
+                break
+            new_text = self._render_profile_text(user_id, full_name, username)
+            if new_text == last_text:
+                continue
+            res = await self.edit_message_text(chat_id, message_id, new_text)
+            if res and res.get("ok"):
+                last_text = new_text
+            elif res and res.get("error_code") == 429:
+                retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
+                await asyncio.sleep(retry_after)
+
+    async def _send_profile(
+        self,
+        chat_id: int,
+        user_id: int,
+        full_name: str,
+        username: str | None,
+        is_admin: bool,
+    ) -> None:
+        self._stop_traffic_task(user_id)
+        self._user_state[user_id] = "viewing_profile"
+        text = self._render_profile_text(user_id, full_name, username)
+        res = await self.send_message(
+            chat_id,
+            text,
+            reply_markup=user_menu_keyboard(is_admin=is_admin),
+        )
+        msg_id = (res or {}).get("result", {}).get("message_id")
+        if msg_id and self.db.get_user_active_mk_requests(user_id):
+            self._traffic_tasks[user_id] = asyncio.create_task(
+                self._profile_countdown_updater(
+                    chat_id, user_id, int(msg_id), full_name, username, text
+                )
+            )
+
+    async def _send_latest_sms(self, chat_id: int, user_id: int, is_admin: bool) -> None:
+        current = self.db.get_user_number(user_id)
+        if not current:
+            await self.send_message(
+                chat_id,
+                "ℹ️ You don't have a number yet. Tap <b>Get Number</b> first.",
+                reply_markup=user_menu_keyboard(is_admin=is_admin),
+            )
+            return
+
+        msgs = self.db.get_messages_for_number(current["number"], limit=5)
+        if not msgs:
+            await self.send_message(
+                chat_id,
+                f"📭 No SMS received yet for <code>{html.escape(current['number'])}</code>.",
+                reply_markup=user_menu_keyboard(is_admin=is_admin),
+            )
+            return
+
+        lines = [f"📩 <b>Latest SMS for</b> <code>{html.escape(current['number'])}</code>:"]
+        for m in msgs:
+            otp_part = f" | OTP: <code>{html.escape(m['otp'])}</code>" if m.get("otp") else ""
+            lines.append(
+                f"\n• <b>{html.escape(m.get('source') or 'Unknown')}</b>{otp_part}\n"
+                f"<pre>{html.escape(m.get('message') or '')}</pre>"
+            )
+        await self.send_message(chat_id, "\n".join(lines), reply_markup=user_menu_keyboard(is_admin=is_admin))
+
+    async def _handle_mk_whoami(self, chat_id: int) -> None:
+        if not self.mk.is_configured:
+            await self.send_message(
+                chat_id,
+                "⚠️ Set <code>MK_API_KEY</code> in <code>.env</code> first.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+        try:
+            who = await self.mk.whoami()
+            lines = [
+                "╔══════════════════════╗",
+                "  🔑 <b>MK NETWORK WHOAMI</b>",
+                "╚══════════════════════╝",
+                "",
+            ]
+            for k, v in who.items():
+                lines.append(f"• <b>{html.escape(str(k))}:</b> <code>{html.escape(str(v))}</code>")
+            await self.send_message(chat_id, "\n".join(lines), reply_markup=self._admin_kb())
+        except MKNetworkError as exc:
+            await self.send_message(
+                chat_id,
+                f"❌ MK Whoami error ({exc.status_code}): <code>{html.escape(exc.message)}</code>",
+                reply_markup=self._admin_kb(),
+            )
+
+    async def _handle_top_users(self, chat_id: int) -> None:
+        top = self.db.get_top_users(limit=10)
+        header = (
+            "╔══════════════════════╗\n"
+            "  🏆 <b>TOP 10 USERS</b>\n"
+            "╚══════════════════════╝"
+        )
+        if not top:
+            await self.send_message(chat_id, f"{header}\n\nNo users yet.", reply_markup=self._admin_kb())
+            return
+        lines = [header, ""]
+        for idx, u in enumerate(top, start=1):
+            uname = f"@{html.escape(u['username'])}" if u.get("username") else "-"
+            name = html.escape(u.get("full_name") or "User")
+            lines.append(
+                f"{idx}. <b>{name}</b> ({uname}) [<code>{u['user_id']}</code>]\n"
+                f"   📩 <b>{u['codes_received']}</b> codes | 📞 {u['numbers_taken']} numbers"
+            )
+        await self.send_message(chat_id, "\n".join(lines), reply_markup=self._admin_kb())
+
+    async def _handle_active_orders(self, chat_id: int) -> None:
+        reqs = self.db.get_active_mk_requests()
+        header = (
+            "╔══════════════════════╗\n"
+            "  ⏳ <b>ACTIVE ORDERS</b>\n"
+            "╚══════════════════════╝"
+        )
+        if not reqs:
+            await self.send_message(
+                chat_id,
+                f"{header}\n\nNo active 15-minute numbers right now.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+        now = int(time.time())
+        lines = [header, f"\n📊 <b>Total Active Polling:</b> {len(reqs)}\n"]
+        for idx, r in enumerate(reqs[:25], start=1):
+            rem = max(0, 900 - (now - int(r.get("created_at") or now)))
+            mm, ss = divmod(rem, 60)
+            lines.append(
+                f"{idx}. <code>+{html.escape(r['number'])}</code> | "
+                f"{html.escape(r['service_name'])} ({html.escape(r['country'])})\n"
+                f"   👤 <code>{r['user_id']}</code> | {html.escape(r['status'])} | ⏱ <code>{mm:02d}:{ss:02d}</code>"
+            )
+        await self.send_message(chat_id, "\n".join(lines), reply_markup=self._admin_kb())
+
+    async def _process_user_lookup(self, chat_id: int, query: str) -> None:
+        info = self.db.lookup_user_details(query)
+        if not info:
+            await self.send_message(
+                chat_id,
+                f"⚠️ User <code>{html.escape(query)}</code> not found.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+        u = info["user"]
+        uname = f"@{html.escape(u['username'])}" if u.get("username") else "-"
+        status = "🚫 BANNED" if u.get("is_banned") else "✅ ACTIVE"
+        lines = [
+            "╔══════════════════════╗",
+            "  🔍 <b>USER LOOKUP</b>",
+            "╚══════════════════════╝",
+            "",
+            f"🪪 <b>Name:</b> {html.escape(u.get('full_name') or 'User')}",
+            f"🔗 <b>Username:</b> {uname}",
+            f"🆔 <b>User ID:</b> <code>{u['user_id']}</code>",
+            f"📌 <b>Status:</b> {status}",
+            f"🔢 <b>Number Limit:</b> <code>{u.get('number_limit') or 1}</code>",
+            f"📞 <b>Total Numbers Taken:</b> <code>{info['total_requests']}</code>",
+            f"📩 <b>Total Codes Received:</b> <code>{info['total_codes']}</code>",
+        ]
+        active = info["active_requests"]
+        if active:
+            lines.append(f"\n⏳ <b>Active Now ({len(active)}):</b>")
+            for a in active:
+                lines.append(f"• <code>+{html.escape(a['number'])}</code> ({html.escape(a['service_name'])})")
+        if info["recent_logs"]:
+            lines.append("\n📜 <b>Last Actions:</b>")
+            for lg in info["recent_logs"]:
+                lines.append(f"• <code>{html.escape(lg['action'])}</code>")
+        await self.send_message(chat_id, "\n".join(lines), reply_markup=self._admin_kb())
+
+    async def send_full_report(
+        self,
+        reason: str = "Manual Report",
+        target_chat_ids: list[int] | None = None,
+        error_detail: str = "",
+    ) -> None:
+        """Send a formatted summary + detailed .txt report to admins."""
+        recipients = target_chat_ids if target_chat_ids is not None else list(self.admin_ids)
+        if not recipients or not self.token:
+            return
+
+        report = self.db.get_full_report_data()
+        stats = report["stats"]
+        users = report["users"]
+        recent_sms = report["recent_sms"]
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        ts_str = now_utc.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        summary_lines = [
+            "╔══════════════════════╗",
+            "  📊 <b>BOT FULL REPORT</b>",
+            "╚══════════════════════╝",
+            "",
+            f"📌 <b>Reason:</b> {html.escape(reason)}",
+            f"🕒 <b>Time:</b> <code>{ts_str}</code>",
+            f"👥 <b>Total Users:</b> <b>{stats['total_users']}</b>",
+            f"📞 <b>Total Numbers Taken:</b> <b>{stats['total_requests']}</b>",
+            f"📩 <b>Total OTP Codes:</b> <b>{stats['total_messages']}</b>",
+        ]
+        if error_detail:
+            summary_lines.append(f"⚠️ <b>Error:</b> <code>{html.escape(error_detail[:300])}</code>")
+
+        if users:
+            summary_lines.append("\n👤 <b>User Breakdown (Top 15):</b>")
+            for idx, u in enumerate(users[:15], start=1):
+                uname = f"@{html.escape(u['username'])}" if u.get("username") else "-"
+                name = html.escape(u.get("full_name") or "User")
+                summary_lines.append(
+                    f"{idx}. <b>{name}</b> ({uname}) [<code>{u['user_id']}</code>] — "
+                    f"<b>{u['numbers_taken']}</b> nums | <b>{u['codes_received']}</b> codes"
+                )
+
+        summary_text = "\n".join(summary_lines)
+
+        # Build detailed .txt file
+        txt_lines = [
+            "============================================================",
+            "MK NETWORK TELEGRAM BOT - FULL DETAILED REPORT",
+            "============================================================",
+            f"Reason            : {reason}",
+            f"Generated At      : {ts_str}",
+            f"Total Users       : {stats['total_users']}",
+            f"Total Numbers     : {stats['total_requests']}",
+            f"Total OTP Codes   : {stats['total_messages']}",
+        ]
+        if error_detail:
+            txt_lines.append(f"Error Details     : {error_detail}")
+
+        txt_lines.extend([
+            "",
+            "------------------------------------------------------------",
+            "ALL USERS BREAKDOWN",
+            "------------------------------------------------------------",
+        ])
+        if not users:
+            txt_lines.append("No users recorded.")
+        else:
+            for idx, u in enumerate(users, start=1):
+                uname = f"@{u['username']}" if u.get("username") else "-"
+                status = "BANNED" if u.get("is_banned") else "ACTIVE"
+                joined = datetime.datetime.fromtimestamp(int(u["first_seen"]), tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")
+                txt_lines.append(
+                    f"{idx}. {u.get('full_name') or 'User'} ({uname}) | ID: {u['user_id']} | "
+                    f"Numbers: {u['numbers_taken']} | Codes: {u['codes_received']} | "
+                    f"Limit: {u.get('number_limit') or 1} | {status} | Joined: {joined} UTC"
+                )
+
+        txt_lines.extend([
+            "",
+            "------------------------------------------------------------",
+            "RECENT 50 OTP / SMS RECORDS",
+            "------------------------------------------------------------",
+        ])
+        if not recent_sms:
+            txt_lines.append("No SMS recorded.")
+        else:
+            for idx, m in enumerate(recent_sms, start=1):
+                t_val = m.get("received_at") or datetime.datetime.fromtimestamp(
+                    int(m["created_at"]), tz=datetime.timezone.utc
+                ).strftime("%Y-%m-%d %H:%M:%S")
+                txt_lines.append(
+                    f"{idx}. [{t_val}] {m.get('source') or 'Service'} | +{m['number']} | "
+                    f"{m.get('range_name') or '-'} | OTP: {m.get('otp') or '-'}"
+                )
+
+        tmp_path = os.path.join(
+            tempfile.gettempdir(),
+            f"bot_report_{now_utc.strftime('%Y%m%d_%H%M%S')}.txt",
+        )
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(txt_lines))
+
+            markup = admin_panel_keyboard(self._is_maintenance()) if target_chat_ids is not None else None
+            for rid in recipients:
+                await self.send_message(rid, summary_text, reply_markup=markup)
+                await self.send_document(rid, tmp_path, caption=f"📄 Full Report ({reason})")
+        finally:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    def _render_logs_text(self) -> str:
+        logs = self.db.get_recent_logs(limit=20)
+        header = (
+            "╔══════════════════════╗\n"
+            "  📜 <b>BOT ACTIVITY LOGS</b>\n"
+            "╚══════════════════════╝"
+        )
+        if not logs:
+            return f"{header}\n\nNo activity recorded yet."
+        lines = [header, ""]
+        for row in logs:
+            uname = f"@{html.escape(row['username'])}" if row.get("username") else "-"
+            name = html.escape(row.get("full_name") or "User")
+            ts = datetime.datetime.fromtimestamp(int(row["created_at"]), tz=datetime.timezone.utc).strftime("%H:%M:%S")
+            lines.append(
+                f"• <code>{ts}</code> | <b>{name}</b> ({uname}) [<code>{row['user_id']}</code>] → "
+                f"<code>{html.escape(row['action'])}</code>"
+            )
+        lines.append("\n──────────────────────")
+        lines.append("<i>⚡ Auto-updates every 3s</i>")
+        return "\n".join(lines)
+
+    async def _logs_updater(self, chat_id: int, user_id: int, message_id: int, initial_text: str) -> None:
+        last_text = initial_text
+        while self._user_state.get(user_id) == "viewing_logs":
+            await asyncio.sleep(3)
+            if self._user_state.get(user_id) != "viewing_logs":
+                break
+            new_text = self._render_logs_text()
+            if new_text == last_text:
+                continue
+            res = await self.edit_message_text(chat_id, message_id, new_text)
+            if res and res.get("ok"):
+                last_text = new_text
+            elif res and res.get("error_code") == 429:
+                retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
+                await asyncio.sleep(retry_after)
+
+    async def _send_logs(self, chat_id: int, user_id: int) -> None:
+        self._stop_traffic_task(user_id)
+        self._user_state[user_id] = "viewing_logs"
+        text = self._render_logs_text()
+        res = await self.send_message(
+            chat_id,
+            text,
+            reply_markup=admin_panel_keyboard(self._is_maintenance()),
+        )
+        msg_id = (res or {}).get("result", {}).get("message_id")
+        if msg_id:
+            self._traffic_tasks[user_id] = asyncio.create_task(
+                self._logs_updater(chat_id, user_id, int(msg_id), text)
+            )
+
+    async def _handle_users_list(self, chat_id: int) -> None:
+        users = self.db.list_users(limit=25)
+        if not users:
+            await self.send_message(
+                chat_id,
+                "👥 No users have started the bot yet.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        lines = ["👥 <b>Recent Users (Latest 25)</b>\n"]
+        for u in users:
+            uname = f"@{html.escape(u['username'])}" if u.get("username") else "-"
+            started = datetime.datetime.fromtimestamp(u["first_seen"], tz=datetime.timezone.utc).strftime("%m-%d %H:%M")
+            ban_tag = " 🚫" if u.get("is_banned") else ""
+            lim = u.get("number_limit") or 1
+            lines.append(
+                f"• <b>{html.escape(u.get('full_name') or 'User')}</b> ({uname}){ban_tag}\n"
+                f"  ID: <code>{u['user_id']}</code> | Limit: <b>{lim}</b> | Joined: <code>{started} UTC</code>"
+            )
+        await self.send_message(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=admin_panel_keyboard(self._is_maintenance()),
+        )
+
+    @staticmethod
+    def _health_rank(health: str) -> int:
+        h = health.lower()
+        if "excellent" in h:
+            return 0
+        if "good" in h:
+            return 1
+        if "fair" in h or "ok" in h:
+            return 2
+        return 3
+
+    async def _fetch_mk_access_list_text(self) -> str:
+        if not self.mk.is_configured:
+            return "⚠️ Set <code>MK_API_KEY</code> in <code>.env</code> to view MK Access List."
+        try:
+            acc = await self.mk.access_list(limit=500)
+            items = self._extract_items(acc)
+        except MKNetworkError as exc:
+            return f"⚠️ Could not load MK Access List: <code>{html.escape(exc.message)}</code>"
+
+        header = (
+            "╔══════════════════════╗\n"
+            "  🌐 <b>MK ACCESS LIST</b>\n"
+            "╚══════════════════════╝"
+        )
+        if not items:
+            return f"{header}\n\nNo active ranges returned."
+
+        sorted_items = sorted(
+            items,
+            key=lambda x: self._health_rank(str(x.get("health") or x.get("status") or "")),
+        )
+
+        lines = [header, f"\n📊 <b>Total Ranges:</b> {len(sorted_items)} (Top 15 shown)\n"]
+        for idx, it in enumerate(sorted_items[:15], start=1):
+            country = str(it.get("country") or "Unknown")
+            rng = str(it.get("range") or it.get("range_code") or "-")
+            cat = find_country_by_label(rng) or find_country_by_label(country)
+            country_disp = cat.label if cat else country
+            health = str(it.get("health") or it.get("status") or "-")
+            hl = health.lower()
+            svcs = it.get("services") or it.get("platforms") or it.get("operator") or ""
+            if isinstance(svcs, list):
+                svcs = ", ".join(str(s) for s in svcs)
+            last_act = str(it.get("last_otp") or it.get("last_activity") or it.get("updated_at") or "")
+            meta_parts = [p for p in [str(svcs).strip(), health, last_act] if p and p != "-"]
+            lines.append(
+                f"{idx}. <b>{html.escape(country_disp)}</b> — <code>{html.escape(rng)}</code>\n"
+                f"   <i>{html.escape(' | '.join(meta_parts))}</i>"
+            )
+
+        lines.append("\n──────────────────────")
+        lines.append("<i>⚡ Auto-updates every 5s</i>")
+        return "\n".join(lines)
+
+    async def _access_list_updater(
+        self,
+        chat_id: int,
+        user_id: int,
+        message_id: int,
+        initial_text: str,
+    ) -> None:
+        last_text = initial_text
+        while self._user_state.get(user_id) == "viewing_access_list":
+            await asyncio.sleep(5)
+            if self._user_state.get(user_id) != "viewing_access_list":
+                break
+            new_text = await self._fetch_mk_access_list_text()
+            if new_text == last_text:
+                continue
+            res = await self.edit_message_text(chat_id, message_id, new_text)
+            if res and res.get("ok"):
+                last_text = new_text
+            elif res and res.get("error_code") == 429:
+                retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
+                await asyncio.sleep(retry_after)
+
+    async def _send_mk_access_list(self, chat_id: int, user_id: int) -> None:
+        self._stop_traffic_task(user_id)
+        self._user_state[user_id] = "viewing_access_list"
+        text = await self._fetch_mk_access_list_text()
+        res = await self.send_message(
+            chat_id,
+            text,
+            reply_markup=admin_panel_keyboard(self._is_maintenance()),
+        )
+        msg_id = (res or {}).get("result", {}).get("message_id")
+        if msg_id:
+            self._traffic_tasks[user_id] = asyncio.create_task(
+                self._access_list_updater(chat_id, user_id, int(msg_id), text)
+            )
+
+    async def _handle_country_stock(self, chat_id: int) -> None:
+        stock = self.db.list_all_ranges_stock()
+        if not stock:
+            await self.send_message(
+                chat_id,
+                "📦 No numbers in stock.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        lines = ["📦 <b>Country / Range Stock</b>\n"]
+        for s in stock[:30]:
+            lines.append(
+                f"• <b>{html.escape(s['range_name'])}</b>: "
+                f"Avail <b>{s['avail']}</b> | Assigned {s['assigned']} | Used {s['used']}"
+            )
+        await self.send_message(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=admin_panel_keyboard(self._is_maintenance()),
+        )
+
+    async def _handle_delete_range_prompt(self, chat_id: int, user_id: int) -> None:
+        stock = self.db.list_all_ranges_stock()
+        if not stock:
+            await self.send_message(
+                chat_id,
+                "⚠️ No ranges found to delete.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        self._user_state[user_id] = "awaiting_delete_range"
+        rows: list[list[dict[str, str]]] = []
+        row: list[dict[str, str]] = []
+        for s in stock[:20]:
+            row.append({"text": s["range_name"]})
+            if len(row) == 2:
+                rows.append(row)
+                row = []
+        if row:
+            rows.append(row)
+        rows.append([{"text": "Cancel"}])
+        await self.send_message(
+            chat_id,
+            "🗑 <b>Tap or send the exact Range Name to delete all its numbers:</b>",
+            reply_markup={"keyboard": rows, "resize_keyboard": True},
+        )
+
+    async def _handle_recent_sms(self, chat_id: int) -> None:
+        msgs = self.db.get_recent_messages(limit=10)
+        if not msgs:
+            await self.send_message(
+                chat_id,
+                "📭 No SMS received yet.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        lines = ["📩 <b>Recent 10 Incoming SMS</b>\n"]
+        for m in msgs:
+            otp_str = f"<code>{html.escape(m['otp'])}</code>" if m.get("otp") else "-"
+            lines.append(
+                f"• <b>{html.escape(m.get('source') or 'Unknown')}</b> | "
+                f"<code>+{html.escape(m['number'])}</code> | OTP: {otp_str}"
+            )
+        await self.send_message(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=admin_panel_keyboard(self._is_maintenance()),
+        )
+
+    async def _process_set_limit(self, chat_id: int, text: str) -> None:
+        parts = text.split()
+        if len(parts) != 2 or not parts[0].lstrip("-").isdigit() or not parts[1].isdigit():
+            await self.send_message(
+                chat_id,
+                "⚠️ Invalid format. Use: <code>User_ID Limit</code> (e.g. <code>123456789 5</code>)",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        target_id = int(parts[0])
+        limit_val = int(parts[1])
+        if not 1 <= limit_val <= 15:
+            await self.send_message(
+                chat_id,
+                "⚠️ Limit must be between <b>1</b> and <b>15</b>.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        updated = self.db.set_user_number_limit(target_id, limit_val)
+        if not updated:
+            await self.send_message(
+                chat_id,
+                f"⚠️ User <code>{target_id}</code> not found in database (user must /start the bot first).",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        await self.send_message(
+            chat_id,
+            f"✅ Number limit for <code>{target_id}</code> set to <b>{limit_val}</b>.",
+            reply_markup=admin_panel_keyboard(self._is_maintenance()),
+        )
+
+    async def _process_ban_toggle(self, chat_id: int, text: str) -> None:
+        if not text.lstrip("-").isdigit():
+            await self.send_message(
+                chat_id,
+                "⚠️ Invalid User ID.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+        target_id = int(text)
+        currently_banned = self.db.is_user_banned(target_id)
+        updated = self.db.set_user_banned(target_id, not currently_banned)
+        if not updated:
+            await self.send_message(
+                chat_id,
+                f"⚠️ User <code>{target_id}</code> not found in database.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+        status = "BANNED 🚫" if not currently_banned else "UNBANNED ✅"
+        await self.send_message(
+            chat_id,
+            f"User <code>{target_id}</code> is now <b>{status}</b>.",
+            reply_markup=admin_panel_keyboard(self._is_maintenance()),
+        )
+
+    async def _process_bulk_add(
+        self,
+        chat_id: int,
+        body: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> None:
+        items: list[tuple[str, str]] = []
+        for token in body.replace(",", "\n").splitlines():
+            token = token.strip()
+            if not token:
+                continue
+            if "|" in token:
+                num, rname = token.split("|", 1)
+                items.append((num.strip(), rname.strip()))
+            else:
+                for num in token.split():
+                    items.append((num.strip(), "Unknown"))
+
+        added = self.db.bulk_upsert_numbers(items)
+        await self.send_message(
+            chat_id,
+            f"✅ Added/updated <b>{added}</b> numbers in pool.",
+            reply_markup=reply_markup or admin_panel_keyboard(),
+        )
+
+    async def _process_broadcast(self, admin_chat_id: int, text: str) -> None:
+        user_ids = self.db.get_all_user_ids()
+        sent = 0
+        failed = 0
+        for uid in user_ids:
+            res = await self.send_message(uid, f"📢 <b>Announcement</b>\n\n{html.escape(text)}")
+            if res and res.get("ok"):
+                sent += 1
+            else:
+                failed += 1
+        await self.send_message(
+            admin_chat_id,
+            f"✅ Broadcast complete: <b>{sent}</b> sent, <b>{failed}</b> failed.",
+            reply_markup=admin_panel_keyboard(self._is_maintenance()),
+        )
+
+    async def _handle_all_user_ids(self, chat_id: int) -> None:
+        users = self.db.list_all_users_basic()
+        if not users:
+            await self.send_message(chat_id, "👥 No users yet.", reply_markup=self._admin_kb())
+            return
+
+        lines = [f"🆔 <b>All User IDs ({len(users)} total)</b>\n"]
+        for idx, u in enumerate(users[:60], start=1):
+            uname = f"@{html.escape(u['username'])}" if u.get("username") else "-"
+            name = html.escape(u.get("full_name") or "User")
+            ban = " 🚫" if u.get("is_banned") else ""
+            lines.append(f"{idx}. <code>{u['user_id']}</code> — {name} ({uname}){ban}")
+
+        if len(users) > 60:
+            lines.append(f"\n<i>Showing first 60 of {len(users)}. Full list attached as .txt below.</i>")
+
+        await self.send_message(chat_id, "\n".join(lines), reply_markup=self._admin_kb())
+
+        if len(users) > 60:
+            tmp_path = os.path.join(tempfile.gettempdir(), "all_user_ids.txt")
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as fh:
+                    for idx, u in enumerate(users, start=1):
+                        uname = f"@{u['username']}" if u.get("username") else "-"
+                        fh.write(f"{idx}. {u['user_id']} | {u.get('full_name') or 'User'} ({uname})\n")
+                await self.send_document(chat_id, tmp_path, caption=f"📄 All {len(users)} User IDs")
+            finally:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _format_uptime(seconds: float) -> str:
+        total = max(0, int(seconds))
+        days, rem = divmod(total, 86400)
+        hours, rem = divmod(rem, 3600)
+        mins, secs = divmod(rem, 60)
+        parts = []
+        if days:
+            parts.append(f"{days}d")
+        if hours or days:
+            parts.append(f"{hours}h")
+        parts.append(f"{mins}m {secs}s")
+        return " ".join(parts)
+
+    async def _handle_stats(self, chat_id: int) -> None:
+        stats = self.db.get_stats()
+        maint = "ON" if self._is_maintenance() else "OFF"
+        uptime_str = self._format_uptime(time.monotonic() - self._started_at)
+        await self.send_message(
+            chat_id,
+            (
+                "📊 <b>Bot Stats</b>\n"
+                f"• Live Uptime: <code>{uptime_str}</code>\n"
+                f"• Maintenance: <b>{maint}</b>\n"
+                f"• Total Users: <b>{stats['total_users']}</b>\n"
+                f"• Total Numbers: <b>{stats['total_numbers']}</b>\n"
+                f"• Available: <b>{stats['available_numbers']}</b>\n"
+                f"• Currently Assigned: <b>{stats['assigned_numbers']}</b>\n"
+                f"• Used (Burned): <b>{stats['used_numbers']}</b>\n"
+                f"• Total SMS Received: <b>{stats['total_messages']}</b>"
+            ),
+            reply_markup=admin_panel_keyboard(self._is_maintenance()),
+        )
+
+    async def _handle_sync(self, chat_id: int) -> None:
+        if not self.mk.is_configured:
+            await self.send_message(
+                chat_id,
+                "⚠️ Set <code>MK_API_KEY</code> in <code>.env</code> first.",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+            return
+
+        try:
+            who = await self.mk.whoami()
+            acc = await self.mk.access_list(limit=500)
+            items = self._extract_items(acc)
+            rate_limit = who.get("rate_limit", "-")
+            await self.send_message(
+                chat_id,
+                (
+                    "✅ <b>MK Network API Connected</b>\n"
+                    f"• Rate Limit: <code>{html.escape(str(rate_limit))}</code>\n"
+                    f"• Available Ranges: <b>{len(items)}</b>"
+                ),
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )
+        except MKNetworkError as exc:
+            await self.send_message(
+                chat_id,
+                f"❌ MK API error ({exc.status_code}): <code>{html.escape(exc.message)}</code>",
+                reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            )

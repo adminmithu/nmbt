@@ -1,0 +1,81 @@
+"""Format OTP messages for Telegram user inbox and public OTP Group."""
+
+from __future__ import annotations
+
+import html
+import re
+from typing import Any
+
+from mk_catalog import format_country_with_flag
+
+# Matches common OTP formats like 123456, 1234, G-482913, or 123-456
+_OTP_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Za-z]{1,3}-)?\d{4,8}(?:-\d{3,4})?(?![A-Za-z0-9])"
+)
+
+
+def extract_otp(message: str) -> str | None:
+    """Return the first likely OTP/verification code from an SMS body."""
+    if not message:
+        return None
+    match = _OTP_PATTERN.search(message)
+    return match.group(0) if match else None
+
+
+def _esc(value: Any, default: str = "-") -> str:
+    if value is None or value == "":
+        return default
+    return html.escape(str(value))
+
+
+def mask_phone_number(number: str) -> str:
+    """Mask middle digits for public OTP group display (e.g. +2347XXXX6111)."""
+    digits = str(number or "").strip().lstrip("+")
+    if len(digits) <= 6:
+        return f"+{digits}" if digits else "-"
+    if len(digits) <= 8:
+        return f"+{digits[:2]}XXXX{digits[-2:]}"
+    return f"+{digits[:4]}XXXX{digits[-4:]}"
+
+
+def format_otp_group_message(payload: dict[str, Any]) -> tuple[str, str | None]:
+    """Format an incoming SMS into the public OTP Group card and return (text, otp)."""
+    data = payload.get("data") or payload
+    source = str(data.get("source") or "Service")
+    number = str(data.get("number") or "")
+    range_name = str(data.get("range_name") or "Unknown")
+    raw_msg = str(data.get("message") or "")
+    otp = extract_otp(raw_msg)
+
+    masked = mask_phone_number(number)
+    flag, country_disp = format_country_with_flag(range_name, number)
+    otp_display = f"<code>{_esc(otp)}</code>" if otp else "<i>See message</i>"
+
+    text = "\n".join([
+        "╔══════════════════════╗",
+        f"  📩 <b>{_esc(source)} OTP RECEIVED</b>",
+        "╚══════════════════════╝",
+        "",
+        f"📞 {flag} <code>{_esc(masked)}</code>",
+        "💬 <b>Language:</b> #EN",
+        f"🌍 <b>Country:</b> {_esc(country_disp)}",
+        f"🔐 <b>OTP:</b> {otp_display}",
+        "",
+        "──────────────────────",
+    ])
+    return text, otp
+
+
+def format_user_otp_message(payload: dict[str, Any]) -> tuple[str, str | None]:
+    """Format an incoming SMS for the user's private bot inbox (flag + number + copy OTP button)."""
+    data = payload.get("data") or payload
+    number = str(data.get("number") or "").strip().lstrip("+")
+    range_name = str(data.get("range_name") or "")
+    raw_msg = str(data.get("message") or "")
+    otp = extract_otp(raw_msg)
+    flag, _ = format_country_with_flag(range_name, number)
+
+    num_display = f"+{number}" if number else "-"
+    if otp:
+        return f"📱 {flag} <code>{_esc(num_display)}</code>", otp
+    return f"📱 {flag} <code>{_esc(num_display)}</code>\n<pre>{_esc(raw_msg)}</pre>", None
