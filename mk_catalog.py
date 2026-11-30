@@ -64,6 +64,25 @@ SERVICE_CHOICES: tuple[str, ...] = (
 )
 
 
+def get_all_services(dynamic_rows: list[dict] | None = None) -> list[str]:
+    """Return base SERVICE_CHOICES merged with any new services from live MK dynamic_ranges."""
+    base = [s for s in SERVICE_CHOICES if s != "All Platforms"]
+    seen = {s.lower() for s in base}
+    if dynamic_rows:
+        for row in dynamic_rows:
+            if not row.get("is_active", 1):
+                continue
+            svcs_raw = str(row.get("services") or "")
+            for part in svcs_raw.split(","):
+                s = part.strip()
+                if not s or s.lower() in seen or s.lower() in ("all platforms", "all", "other", "-"):
+                    continue
+                seen.add(s.lower())
+                base.append(s)
+    base.append("All Platforms")
+    return base
+
+
 def get_countries_for_service(
     service_name: str,
     dynamic_rows: list[dict] | None = None,
