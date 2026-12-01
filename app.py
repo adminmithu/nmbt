@@ -25,7 +25,7 @@ from formatter import (
     format_radar_feed_message,
     format_user_otp_message,
 )
-from mk_catalog import format_country_with_flag
+from mk_catalog import format_country_with_flag, get_rate_for_number
 from mk_client import MKNetworkError
 
 load_dotenv()
@@ -87,6 +87,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
         country = str(item.get("country") or req_info["country"])
         svc = str(req_info["service_name"] or "Service")
 
+        rate_bdt, rate_usd = get_rate_for_number(req_info.get("range_code", ""), num)
         db.save_message(
             number=num,
             source=svc,
@@ -94,6 +95,8 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
             otp=otp,
             received_at=str(m.get("received_at") or ""),
             range_name=country,
+            rate_bdt=rate_bdt,
+            rate_usd=rate_usd,
         )
 
         payload = {
@@ -150,24 +153,37 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                         if status in ("expired", "not_found"):
                             db.update_mk_request_status(req_id, status)
                             card_msg_id = int(req_info.get("card_message_id") or 0)
-                            if status == "expired" and req_info["status"] != "expired" and card_msg_id > 0:
-                                num_disp = f"+{req_info['number']}"
-                                exp_flag, _ = format_country_with_flag(req_info.get("country", ""), req_info["number"])
-                                deliver_tasks.append(
-                                    asyncio.create_task(
-                                        bot.edit_message_text(
-                                            req_info["user_id"],
-                                            card_msg_id,
-                                            "Number Expired (15 min)",
-                                            reply_markup={
-                                                "inline_keyboard": [
-                                                    [{"text": f"{exp_flag} {num_disp}", "copy_text": {"text": num_disp}, "style": "primary"}],
-                                                    [{"text": "NUMBER EXPIRED (15 MIN)", "callback_data": "noop", "style": "danger"}],
-                                                ]
-                                            },
+                            if (
+                                status == "expired"
+                                and req_info["status"] != "expired"
+                                and card_msg_id > 0
+                                and not db.card_has_received_otp(req_info["user_id"], card_msg_id)
+                            ):
+                                card_reqs = db.get_mk_requests_by_card(req_info["user_id"], card_msg_id)
+                                # Only expire the card once ALL numbers on this card are expired/not_found
+                                all_done = all(r["status"] in ("expired", "not_found") for r in card_reqs) if card_reqs else True
+                                if all_done:
+                                    nums_for_card = card_reqs or [req_info]
+                                    kb_rows: list[list[dict[str, Any]]] = []
+                                    for cr in nums_for_card:
+                                        num_disp = f"+{cr['number']}"
+                                        exp_flag, _ = format_country_with_flag(cr.get("country", ""), cr["number"])
+                                        kb_rows.append([
+                                            {"text": f"{exp_flag} {num_disp}", "copy_text": {"text": num_disp}, "style": "primary"}
+                                        ])
+                                    kb_rows.append([
+                                        {"text": "SESSION EXPIRED (15 MIN)", "callback_data": "noop", "style": "danger"}
+                                    ])
+                                    deliver_tasks.append(
+                                        asyncio.create_task(
+                                            bot.edit_message_text(
+                                                req_info["user_id"],
+                                                card_msg_id,
+                                                "Session Expired (15 min)",
+                                                reply_markup={"inline_keyboard": kb_rows},
+                                            )
                                         )
                                     )
-                                )
                             continue
 
                         if status != req_info["status"]:

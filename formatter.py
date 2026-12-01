@@ -8,10 +8,11 @@ from typing import Any
 
 from mk_catalog import format_country_with_flag
 
-# Matches common OTP formats like 123456, 1234, G-482913, or 123-456
+# Matches common OTP formats like 123456, 1234, G-482913, 123-456, or 123 456
 _OTP_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?:[A-Za-z]{1,3}-)?\d{4,8}(?:-\d{3,4})?(?![A-Za-z0-9])"
 )
+_SPACED_OTP_PATTERN = re.compile(r"(?<!\d)(\d{3})\s(\d{3})(?!\d)")
 
 
 def extract_otp(message: str) -> str | None:
@@ -19,7 +20,12 @@ def extract_otp(message: str) -> str | None:
     if not message:
         return None
     match = _OTP_PATTERN.search(message)
-    return match.group(0) if match else None
+    if match:
+        return match.group(0)
+    spaced = _SPACED_OTP_PATTERN.search(message)
+    if spaced:
+        return f"{spaced.group(1)}{spaced.group(2)}"
+    return None
 
 
 def _esc(value: Any, default: str = "-") -> str:

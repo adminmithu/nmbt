@@ -2104,6 +2104,7 @@ class TelegramBotHandler:
             f"👥 <b>Total Users:</b> <b>{stats['total_users']}</b>",
             f"📞 <b>Total Numbers Taken:</b> <b>{stats['total_requests']}</b>",
             f"📩 <b>Total OTP Codes:</b> <b>{stats['total_messages']}</b>",
+            f"💰 <b>Total Earnings:</b> <b>৳{stats['earned_bdt']:.2f}</b> (<code>${stats['earned_usd']:.5f}</code>)",
         ]
         if error_detail:
             summary_lines.append(f"⚠️ <b>Error:</b> <code>{html.escape(error_detail[:300])}</code>")
@@ -2599,9 +2600,10 @@ class TelegramBotHandler:
                 f"• Available: <b>{stats['available_numbers']}</b>\n"
                 f"• Currently Assigned: <b>{stats['assigned_numbers']}</b>\n"
                 f"• Used (Burned): <b>{stats['used_numbers']}</b>\n"
-                f"• Total SMS Received: <b>{stats['total_messages']}</b>"
+                f"• Total SMS Received: <b>{stats['total_messages']}</b>\n"
+                f"• Total Earnings: <b>৳{stats['earned_bdt']:.2f}</b> (<code>${stats['earned_usd']:.5f}</code>)"
             ),
-            reply_markup=admin_panel_keyboard(self._is_maintenance()),
+            reply_markup=self._admin_kb(),
         )
 
     async def _handle_sync(self, chat_id: int) -> None:

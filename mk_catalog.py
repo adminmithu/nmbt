@@ -246,3 +246,60 @@ def format_country_with_flag(country: str, number: str = "") -> tuple[str, str]:
         flag = flag_for_number(number)
         return flag, f"{flag} {clean}"
     return "🌍", clean
+
+
+RANGE_RATES: dict[str, tuple[float, float]] = {
+    "393XXX": (0.32, 0.00315),
+    "855XXX": (1.04, 0.01035),
+    "251XXX": (1.13, 0.01125),
+    "2519XXX": (0.0, 0.0),
+    "963XXX": (1.13, 0.01125),
+    "9639XXX": (1.13, 0.01125),
+    "255XXX": (1.53, 0.0153),
+    "2491XXX": (1.01, 0.01008),
+    "2977XXX": (0.90, 0.009),
+    "233XXX": (1.13, 0.01125),
+    "237XXX": (0.81, 0.0081),
+    "237": (0.81, 0.0081),
+    "2588XXX": (1.13, 0.01125),
+    "9779XXX": (1.01, 0.01008),
+    "2246": (0.90, 0.009),
+    "2246XXX": (0.90, 0.009),
+    "3752XXX": (1.17, 0.0117),
+    "2126XXX": (1.04, 0.01035),
+    "9596XXX": (1.17, 0.0117),
+    "5939XXX": (1.13, 0.01125),
+    "961XXX": (1.04, 0.01035),
+    "2222XXX": (1.00, 0.00999),
+    "937XXX": (0.90, 0.009),
+    "601XXX": (1.17, 0.0117),
+    "2290XXX": (0.90, 0.009),
+    "9647XXX": (1.22, 0.01215),
+    "919XXX": (0.68, 0.00675),
+    "260XXX": (0.90, 0.009),
+    "2652XXX": (1.13, 0.01125),
+    "2189XXX": (1.04, 0.01035),
+    "2449XXX": (1.22, 0.01215),
+    "223XXX": (1.01, 0.01008),
+    "79XXX": (0.90, 0.009),
+    "9989XXX": (1.00, 0.00999),
+}
+
+
+def get_rate_for_number(range_code: str = "", number: str = "") -> tuple[float, float]:
+    """Return (rate_bdt, rate_usd) for a range_code or matching number prefix."""
+    rc = str(range_code or "").strip().upper()
+    if rc in RANGE_RATES:
+        return RANGE_RATES[rc]
+    digits = str(number or "").strip().lstrip("+")
+    if digits:
+        best_prefix = ""
+        best_rate = (0.0, 0.0)
+        for code, rate in RANGE_RATES.items():
+            prefix = code.rstrip("X")
+            if prefix and digits.startswith(prefix) and len(prefix) > len(best_prefix):
+                best_prefix = prefix
+                best_rate = rate
+        if best_prefix:
+            return best_rate
+    return (0.0, 0.0)

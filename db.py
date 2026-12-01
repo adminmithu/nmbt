@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -121,6 +122,8 @@ class BotDatabase:
                     message TEXT,
                     otp TEXT,
                     received_at TEXT,
+                    rate_bdt REAL NOT NULL DEFAULT 0,
+                    rate_usd REAL NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL
                 );
 
@@ -151,6 +154,8 @@ class BotDatabase:
             },
             "messages": {
                 "range_name": "TEXT NOT NULL DEFAULT 'Unknown'",
+                "rate_bdt": "REAL NOT NULL DEFAULT 0",
+                "rate_usd": "REAL NOT NULL DEFAULT 0",
             },
             "mk_requests": {
                 "card_message_id": "INTEGER NOT NULL DEFAULT 0",
@@ -161,6 +166,18 @@ class BotDatabase:
             for col_name, col_def in cols.items():
                 if col_name not in existing:
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+
+        # Seed initial starting balance (৳24.20 / $0.2420) once if not yet set
+        init_bdt = os.getenv("INITIAL_EARNED_BDT", "24.20").strip()
+        init_usd = os.getenv("INITIAL_EARNED_USD", "0.2420").strip()
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('total_earned_bdt', ?)",
+            (init_bdt,),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('total_earned_usd', ?)",
+            (init_usd,),
+        )
 
     def upsert_user(self, user_id: int, full_name: str, username: str | None) -> bool:
         """Insert or update user; return True if this is a brand-new user."""
@@ -486,20 +503,36 @@ class BotDatabase:
         otp: str | None,
         received_at: str,
         range_name: str = "Unknown",
+        rate_bdt: float = 0.0,
+        rate_usd: float = 0.0,
     ) -> None:
         clean_num = number.strip().lstrip("+")
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO messages (number, range_name, source, message, otp, received_at, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (number, range_name, source, message, otp, received_at, rate_bdt, rate_usd, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, int(time.time())),
+                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, rate_bdt, rate_usd, int(time.time())),
             )
             conn.execute(
                 "UPDATE numbers SET has_received_sms = 1 WHERE number = ?",
                 (clean_num,),
             )
+            # Persist cumulative earnings in settings so restart/crash/cleanup never alters them
+            if rate_bdt > 0 or rate_usd > 0:
+                row_b = conn.execute("SELECT value FROM settings WHERE key = 'total_earned_bdt'").fetchone()
+                row_u = conn.execute("SELECT value FROM settings WHERE key = 'total_earned_usd'").fetchone()
+                cur_b = float(row_b["value"]) if row_b else 0.0
+                cur_u = float(row_u["value"]) if row_u else 0.0
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('total_earned_bdt', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"{cur_b + rate_bdt:.6f}",),
+                )
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('total_earned_usd', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (f"{cur_u + rate_usd:.6f}",),
+                )
 
     def save_synced_message(
         self,
@@ -691,7 +724,7 @@ class BotDatabase:
             )
             return cur.rowcount
 
-    def get_stats(self) -> dict[str, int]:
+    def get_stats(self) -> dict[str, Any]:
         with self._connect() as conn:
             total = conn.execute("SELECT COUNT(*) FROM numbers WHERE status != 'removed'").fetchone()[0]
             available = conn.execute("SELECT COUNT(*) FROM numbers WHERE status = 'available'").fetchone()[0]
@@ -699,6 +732,8 @@ class BotDatabase:
             used = conn.execute("SELECT COUNT(*) FROM numbers WHERE status = 'used'").fetchone()[0]
             msg_count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
             user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            row_b = conn.execute("SELECT value FROM settings WHERE key = 'total_earned_bdt'").fetchone()
+            row_u = conn.execute("SELECT value FROM settings WHERE key = 'total_earned_usd'").fetchone()
         return {
             "total_numbers": int(total),
             "available_numbers": int(available),
@@ -706,6 +741,8 @@ class BotDatabase:
             "used_numbers": int(used),
             "total_messages": int(msg_count),
             "total_users": int(user_count),
+            "earned_bdt": float(row_b["value"]) if row_b else 0.0,
+            "earned_usd": float(row_u["value"]) if row_u else 0.0,
         }
 
     def save_mk_request(
@@ -810,11 +847,11 @@ class BotDatabase:
         return dict(row) if row else None
 
     def get_mk_requests_by_card(self, user_id: int, card_message_id: int) -> list[dict[str, Any]]:
-        cutoff = int(time.time()) - 960
+        cutoff = int(time.time()) - 1800
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT request_id, number, country, range_code, service_name
+                SELECT request_id, number, country, range_code, service_name, status
                 FROM mk_requests
                 WHERE user_id = ? AND card_message_id = ? AND created_at >= ?
                 ORDER BY request_id ASC
@@ -822,6 +859,19 @@ class BotDatabase:
                 (user_id, card_message_id, cutoff),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def card_has_received_otp(self, user_id: int, card_message_id: int) -> bool:
+        """Return True if ANY number on this card has already received an OTP."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM mk_requests
+                WHERE user_id = ? AND card_message_id = ? AND status IN ('success', 'multiple')
+                LIMIT 1
+                """,
+                (user_id, card_message_id),
+            ).fetchone()
+        return row is not None
 
     def update_mk_request_status(self, request_id: int, status: str) -> None:
         with self._connect() as conn:
