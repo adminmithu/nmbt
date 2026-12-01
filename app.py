@@ -313,13 +313,11 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
             pass
 
 
-def _is_radar_item_fresh(it: dict[str, Any], max_age_seconds: int = 5) -> bool:
-    """Return True if a /radar item arrived within max_age_seconds (or has no parseable timestamp)."""
-    import datetime
+def _is_radar_item_fresh(it: dict[str, Any], max_age_seconds: int = 30) -> bool:
+    """Return True unless an explicit relative age string shows the item is older than max_age_seconds."""
     import re
 
-    # Check relative age strings like "3s ago", "40s ago", "2m ago"
-    for key in ("ago", "time_ago", "age", "time"):
+    for key in ("ago", "time_ago", "age"):
         val = str(it.get(key) or "").strip().lower()
         if not val:
             continue
@@ -328,24 +326,6 @@ def _is_radar_item_fresh(it: dict[str, Any], max_age_seconds: int = 5) -> bool:
             return int(m_sec.group(1)) <= max_age_seconds
         if any(unit in val for unit in ("m", "min", "h", "hour", "d", "day")):
             return False
-
-    # Check ISO / Unix timestamp fields
-    for key in ("received_at_iso", "received_at", "created_at", "timestamp"):
-        raw = it.get(key)
-        if raw is None or raw == "":
-            continue
-        if isinstance(raw, (int, float)):
-            return (datetime.datetime.now(datetime.timezone.utc).timestamp() - float(raw)) <= max_age_seconds
-        s = str(raw).strip()
-        try:
-            dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=datetime.timezone.utc)
-            age = datetime.datetime.now(datetime.timezone.utc).timestamp() - dt.timestamp()
-            return age <= max_age_seconds
-        except ValueError:
-            continue
-
     return True
 
 
@@ -383,7 +363,7 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                     seen_radar[raw_id] = None
                     while len(seen_radar) > 1000:
                         seen_radar.popitem(last=False)
-                    if seeded and _is_radar_item_fresh(it, max_age_seconds=5):
+                    if seeded and _is_radar_item_fresh(it, max_age_seconds=30):
                         new_items.append(it)
 
                 if not seeded:
@@ -395,8 +375,8 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                         svc = str(it.get("sender") or it.get("source") or it.get("service") or "SMS").strip()
                         rng = str(it.get("range") or it.get("range_code") or "-").strip()
                         combo = (rng.lower(), svc.lower())
-                        # Relaxed anti-repeat: max 1 card per (range, service) every 30s
-                        if combo in sent_this_tick or (now_mono - last_sent_combo.get(combo, 0.0) < 30.0):
+                        # Relaxed anti-repeat: max 1 card per (range, service) every 20s
+                        if combo in sent_this_tick or (now_mono - last_sent_combo.get(combo, 0.0) < 20.0):
                             continue
                         sent_this_tick.add(combo)
                         last_sent_combo[combo] = now_mono
