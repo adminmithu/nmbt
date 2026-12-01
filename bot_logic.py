@@ -207,7 +207,7 @@ def otp_group_inline_keyboard(otp: str | None, bot_username: str) -> dict[str, A
     if otp:
         row.append({"text": otp, "copy_text": {"text": otp}, "style": "success"})
     if bot_username:
-        row.append({"text": "📞 Get Number", "url": f"https://t.me/{bot_username}?start=menu", "style": "primary"})
+        row.append({"text": "📞 Get Number", "url": f"https://t.me/{bot_username}", "style": "primary"})
     if not row:
         return None
     return {"inline_keyboard": [row]}
@@ -224,7 +224,7 @@ def radar_group_inline_keyboard(range_code: str, bot_username: str) -> dict[str,
     if range_code and range_code != "-":
         row.append({"text": range_code, "copy_text": {"text": range_code}, "style": "success"})
     if bot_username:
-        row.append({"text": "📞 Get Number", "url": f"https://t.me/{bot_username}?start=menu", "style": "primary"})
+        row.append({"text": "📞 Get Number", "url": f"https://t.me/{bot_username}", "style": "primary"})
     if not row:
         return None
     return {"inline_keyboard": [row]}
@@ -1598,6 +1598,11 @@ class TelegramBotHandler:
                 sent_res = await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
                 card_msg_id = edit_message_id
             else:
+                await self.send_message(
+                    chat_id,
+                    "✅ <b>Number Ready</b>",
+                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                )
                 sent_res = await self.send_message(chat_id, card_text, reply_markup=card_markup)
                 card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
 
@@ -1646,6 +1651,11 @@ class TelegramBotHandler:
         if edit_message_id:
             await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
         else:
+            await self.send_message(
+                chat_id,
+                "✅ <b>Number Ready</b>",
+                reply_markup=user_menu_keyboard(is_admin=is_admin),
+            )
             await self.send_message(chat_id, card_text, reply_markup=card_markup)
 
     async def _send_ranges_keyboard(self, chat_id: int, user_id: int, is_admin: bool) -> None:
