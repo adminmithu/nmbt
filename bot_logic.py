@@ -174,32 +174,37 @@ def admin_hide_countries_keyboard(
 
 def number_card_inline_keyboard(
     service_name: str,
-    full_number: str,
+    numbers: list[str] | str,
     cc_removed: bool = False,
     otp_group_url: str = "",
     country: str = "",
 ) -> dict[str, Any]:
-    display_num = _strip_country_code(full_number) if cc_removed else full_number
+    num_list = [numbers] if isinstance(numbers, str) else list(numbers)
     cc_btn_text = "ADD CC" if cc_removed else "REMOVE CC"
-    flag, _ = format_country_with_flag(country, full_number)
 
-    row3: list[dict[str, Any]] = [
+    keyboard: list[list[dict[str, Any]]] = []
+    if len(num_list) == 1:
+        keyboard.append([{"text": service_name or "All Platforms", "callback_data": "noop", "style": "success"}])
+
+    for raw_num in num_list:
+        clean = str(raw_num).strip().lstrip("+")
+        display_num = _strip_country_code(clean) if cc_removed else f"+{clean}"
+        copy_val = display_num
+        flag, _ = format_country_with_flag(country, clean)
+        keyboard.append([{"text": f"{flag} {display_num}", "copy_text": {"text": copy_val}, "style": "primary"}])
+
+    row_change: list[dict[str, Any]] = [
         {"text": "CHANGE NUMBER", "callback_data": "change_same_range", "style": "danger"}
     ]
     if otp_group_url.startswith(("http://", "https://")):
-        row3.append({"text": "OTP GROUP", "url": otp_group_url, "style": "primary"})
+        row_change.append({"text": "OTP GROUP", "url": otp_group_url, "style": "primary"})
 
-    return {
-        "inline_keyboard": [
-            [{"text": service_name or "All Platforms", "callback_data": "noop", "style": "success"}],
-            [{"text": f"{flag} {display_num}", "copy_text": {"text": display_num}, "style": "primary"}],
-            row3,
-            [
-                {"text": cc_btn_text, "callback_data": "toggle_cc", "style": "primary"},
-                {"text": "⬅️ BACK", "callback_data": "back_to_menu", "style": "danger"},
-            ],
-        ]
-    }
+    keyboard.append(row_change)
+    keyboard.append([
+        {"text": cc_btn_text, "callback_data": "toggle_cc", "style": "primary"},
+        {"text": "⬅️ BACK", "callback_data": "back_to_menu", "style": "danger"},
+    ])
+    return {"inline_keyboard": keyboard}
 
 
 def otp_group_inline_keyboard(otp: str | None, bot_username: str) -> dict[str, Any] | None:
@@ -1390,22 +1395,34 @@ class TelegramBotHandler:
 
         if data == "toggle_cc":
             await self.answer_callback(cb_id)
-            mk_req = self.db.get_latest_mk_request_for_user(user_id)
-            current = self.db.get_user_number(user_id)
-            active_num = (mk_req["number"] if mk_req else None) or (current["number"] if current else None)
-            if not active_num or not message_id:
+            if not message_id:
                 return
+            card_reqs = self.db.get_mk_requests_by_card(user_id, int(message_id))
+            if card_reqs:
+                nums = [r["number"] for r in card_reqs]
+                cty = card_reqs[0].get("country", "")
+                svc = self._user_service.get(user_id) or card_reqs[0].get("service_name") or "All Platforms"
+            else:
+                mk_req = self.db.get_latest_mk_request_for_user(user_id)
+                current = self.db.get_user_number(user_id)
+                active_num = (mk_req["number"] if mk_req else None) or (current["number"] if current else None)
+                if not active_num:
+                    return
+                nums = [active_num]
+                cty = (mk_req.get("country") if mk_req else "") or (current.get("range_name") if current else "")
+                svc = self._user_service.get(user_id) or (mk_req.get("service_name") if mk_req else None) or "All Platforms"
+
             cc_removed = not self._user_cc_removed.get(user_id, False)
             self._user_cc_removed[user_id] = cc_removed
-            svc = self._user_service.get(user_id) or (mk_req.get("service_name") if mk_req else None) or "Any Service"
             await self.edit_message_reply_markup(
                 chat_id,
                 int(message_id),
                 number_card_inline_keyboard(
                     service_name=svc,
-                    full_number=active_num,
+                    numbers=nums,
                     cc_removed=cc_removed,
                     otp_group_url=self.otp_group_url,
+                    country=cty,
                 ),
             )
             return
@@ -1502,6 +1519,7 @@ class TelegramBotHandler:
         svc = service_name or self._user_service.get(user_id) or "Any Service"
 
         if self.mk.is_configured:
+            user_limit = self.db.get_user_number_limit(user_id)
             if not is_admin:
                 rem = self._check_cooldown(user_id, seconds=4.0)
                 if rem > 0:
@@ -1511,26 +1529,11 @@ class TelegramBotHandler:
                     )
                     return
 
-                active_count = self.db.count_user_active_mk_requests(user_id)
-                user_limit = self.db.get_user_number_limit(user_id)
-                if active_count >= user_limit:
-                    await self.send_message(
-                        chat_id,
-                        (
-                            f"⚠️ <b>Number Limit Reached!</b>\n\n"
-                            f"You currently have <b>{active_count}/{user_limit}</b> active number(s) "
-                            "within the 15-minute window.\n"
-                            "Please wait for an active number to expire before taking a new one."
-                        ),
-                        reply_markup=user_menu_keyboard(is_admin=False),
-                    )
-                    return
-
             if not changed and range_name is None and service_name is None:
                 existing = self.db.get_latest_mk_request_for_user(user_id)
                 if existing:
                     cc_removed = self._user_cc_removed.get(user_id, False)
-                    _, c_disp = format_country_with_flag(existing["country"])
+                    _, c_disp = format_country_with_flag(existing["country"], existing["number"])
                     await self.send_message(
                         chat_id,
                         (
@@ -1542,9 +1545,10 @@ class TelegramBotHandler:
                         ),
                         reply_markup=number_card_inline_keyboard(
                             service_name=svc,
-                            full_number=existing["number"],
+                            numbers=[existing["number"]],
                             cc_removed=cc_removed,
                             otp_group_url=self.otp_group_url,
+                            country=existing["country"],
                         ),
                     )
                     return
@@ -1553,17 +1557,25 @@ class TelegramBotHandler:
             if not target_range:
                 await self.send_message(
                     chat_id,
-                    "⚠️ No active range found on MK Network right now. Try <b>Custom Country</b> or try again later.",
+                    "⚠️ No active range found right now. Please try again later.",
                     reply_markup=user_menu_keyboard(is_admin=is_admin),
                 )
                 return
 
-            try:
-                res = await self.mk.get_number(target_range)
-            except MKNetworkError as exc:
+            # Reserve `user_limit` (1 to 15) numbers in parallel!
+            async def _reserve_one() -> dict[str, Any] | MKNetworkError:
+                try:
+                    return await self.mk.get_number(target_range)
+                except MKNetworkError as exc:
+                    return exc
+
+            batch_results = await asyncio.gather(*(_reserve_one() for _ in range(user_limit)))
+            success_items = [r for r in batch_results if isinstance(r, dict)]
+            if not success_items:
+                first_err = next((r for r in batch_results if isinstance(r, MKNetworkError)), None)
                 err_msg = (
-                    f"⚠️ MK Error ({exc.status_code}): <code>{html.escape(exc.message)}</code>"
-                    if is_admin
+                    f"⚠️ MK Error ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
+                    if (is_admin and first_err)
                     else "⚠️ No numbers available for this country right now. Please try another country."
                 )
                 await self.send_message(
@@ -1573,13 +1585,27 @@ class TelegramBotHandler:
                 )
                 return
 
-            req_id = int(res.get("request_id", 0))
-            full_num = str(res.get("full_number") or res.get("number") or "").lstrip("+")
-            country = str(res.get("country") or target_range)
-            expires_at = str(res.get("expires_at") or "")
+            allocated: list[tuple[int, str, str, str]] = []
+            for res in success_items:
+                req_id = int(res.get("request_id", 0))
+                full_num = str(res.get("full_number") or res.get("number") or "").lstrip("+")
+                cty = str(res.get("country") or target_range)
+                exp = str(res.get("expires_at") or "")
+                if req_id and full_num:
+                    allocated.append((req_id, full_num, cty, exp))
 
+            if not allocated:
+                await self.send_message(
+                    chat_id,
+                    "⚠️ Could not reserve numbers right now. Please try again.",
+                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                )
+                return
+
+            country = allocated[0][2]
+            nums_only = [a[1] for a in allocated]
             cc_removed = self._user_cc_removed.get(user_id, False)
-            _, c_disp = format_country_with_flag(country, full_num)
+            _, c_disp = format_country_with_flag(country, nums_only[0])
             card_text = (
                 f"📱 <b>Service:</b> {html.escape(svc)}\n"
                 f"🌍 <b>Country:</b> {html.escape(c_disp)}\n"
@@ -1589,13 +1615,13 @@ class TelegramBotHandler:
             )
             card_markup = number_card_inline_keyboard(
                 service_name=svc,
-                full_number=full_num,
+                numbers=nums_only,
                 cc_removed=cc_removed,
                 otp_group_url=self.otp_group_url,
                 country=country,
             )
             if edit_message_id:
-                sent_res = await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
+                await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
                 card_msg_id = edit_message_id
             else:
                 await self.send_message(
@@ -1606,15 +1632,15 @@ class TelegramBotHandler:
                 sent_res = await self.send_message(chat_id, card_text, reply_markup=card_markup)
                 card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
 
-            if req_id and full_num:
+            for req_id, full_num, cty, exp in allocated:
                 self.db.save_mk_request(
                     request_id=req_id,
                     user_id=user_id,
                     number=full_num,
-                    country=country,
+                    country=cty,
                     range_code=target_range,
                     service_name=svc,
-                    expires_at=expires_at,
+                    expires_at=exp,
                     card_message_id=card_msg_id,
                 )
             return

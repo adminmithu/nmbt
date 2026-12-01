@@ -809,6 +809,20 @@ class BotDatabase:
             ).fetchone()
         return dict(row) if row else None
 
+    def get_mk_requests_by_card(self, user_id: int, card_message_id: int) -> list[dict[str, Any]]:
+        cutoff = int(time.time()) - 960
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT request_id, number, country, range_code, service_name
+                FROM mk_requests
+                WHERE user_id = ? AND card_message_id = ? AND created_at >= ?
+                ORDER BY request_id ASC
+                """,
+                (user_id, card_message_id, cutoff),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def update_mk_request_status(self, request_id: int, status: str) -> None:
         with self._connect() as conn:
             conn.execute(
