@@ -17,12 +17,14 @@ import httpx
 
 from db import BotDatabase
 from mk_catalog import (
+    RANGE_RATES,
     SERVICE_CHOICES,
     find_country_by_label,
     flag_for_number,
     format_country_with_flag,
     get_all_services,
     get_countries_for_service,
+    get_default_user_rate,
 )
 from mk_client import MKNetworkClient, MKNetworkError
 
@@ -32,6 +34,7 @@ _RANGE_BTN_PATTERN = re.compile(r"^(.+?)\s*\(\d+\)$")
 _HIDE_BTN_PATTERN = re.compile(r"^[✅🚫]\s+.+?\(([^)]+)\)$")
 _TRAFFIC_SERVICES = ("Facebook", "Instagram", "Imo", "Discord", "TikTok", "PayPal")
 _PICK_SERVICES = SERVICE_CHOICES
+_WITHDRAW_METHODS = ("bKash", "Nagad", "Rocket", "Binance")
 
 _TWO_DIGIT_CC = {
     "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44",
@@ -67,12 +70,15 @@ def _parse_admin_ids(raw: str) -> set[int]:
 def user_menu_keyboard(is_admin: bool = False) -> dict[str, Any]:
     rows = [
         [
-            {"text": "Get Number", "style": "success"},
-            {"text": "Live Traffic", "style": "primary"},
+            {"text": "𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "style": "success"},
+            {"text": "𝗟𝗜𝗩𝗘 𝗥𝗔𝗗𝗔𝗥", "style": "primary"},
         ],
         [
-            {"text": "My Profile", "style": "primary"},
-            {"text": "Support", "style": "primary"},
+            {"text": "𝗠𝗬 𝗣𝗥𝗢𝗙𝗜𝗟𝗘", "style": "primary"},
+        ],
+        [
+            {"text": "𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪", "style": "danger"},
+            {"text": "𝗦𝗨𝗣𝗣𝗢𝗥𝗧", "style": "success"},
         ],
     ]
     if is_admin:
@@ -218,10 +224,16 @@ def otp_group_inline_keyboard(otp: str | None, bot_username: str) -> dict[str, A
     return {"inline_keyboard": [row]}
 
 
-def user_otp_inline_keyboard(otp: str | None) -> dict[str, Any] | None:
-    if not otp:
+def user_otp_inline_keyboard(otp: str | None, added_tk: float = 0.0) -> dict[str, Any] | None:
+    rows: list[list[dict[str, Any]]] = []
+    if otp:
+        rows.append([{"text": otp, "copy_text": {"text": otp}, "style": "success"}])
+    if added_tk > 0:
+        amt_str = f"{added_tk:g}" if round(added_tk, 2) == round(added_tk, 1) else f"{added_tk:.2f}"
+        rows.append([{"text": f"Added {amt_str} tk", "callback_data": "noop", "style": "primary"}])
+    if not rows:
         return None
-    return {"inline_keyboard": [[{"text": otp, "copy_text": {"text": otp}, "style": "success"}]]}
+    return {"inline_keyboard": rows}
 
 
 def radar_group_inline_keyboard(range_code: str, bot_username: str) -> dict[str, Any] | None:
@@ -279,19 +291,24 @@ def admin_panel_keyboard(
     )
     return {
         "keyboard": [
-            [{"text": "Stats", "style": "primary"}, {"text": "Users List", "style": "primary"}],
-            [{"text": "Top Users", "style": "primary"}, {"text": "All User IDs", "style": "primary"}],
+            [{"text": "Stats", "style": "primary"}, {"text": "Daily OTPs", "style": "primary"}],
+            [{"text": "Today Profit", "style": "primary"}, {"text": "Withdraw History", "style": "primary"}],
+            [{"text": "Users List", "style": "primary"}, {"text": "Top Users", "style": "primary"}],
+            [{"text": "All User IDs", "style": "primary"}, {"text": "User Balance", "style": "success"}],
             [{"text": "Send Message", "style": "success"}, {"text": "Logs", "style": "primary"}],
             [{"text": "Access List", "style": "primary"}, {"text": "Recent SMS", "style": "primary"}],
             [{"text": "Live Traffic", "style": "primary"}, {"text": "Prime Whoami", "style": "primary"}],
             [{"text": "Active Orders", "style": "primary"}, {"text": "User Lookup", "style": "primary"}],
-            [{"text": "Set Limit", "style": "success"}, {"text": "Broadcast", "style": "success"}],
-            [{"text": "Ban / Unban", "style": "danger"}, {"text": "Hide / Show", "style": "primary"}],
-            [{"text": "Delete Range", "style": "danger"}, {"text": "Backup DB", "style": "primary"}],
-            [{"text": "Full Report", "style": "primary"}, {"text": "Reset Used", "style": "danger"}],
-            [{"text": "Clear Available", "style": "danger"}, group_btn],
-            [radar_btn, maint_btn],
-            [{"text": "Restart Bot", "style": "danger"}, {"text": "Back to Menu", "style": "danger"}],
+            [{"text": "Set Limit", "style": "success"}, {"text": "Set Rate", "style": "success"}],
+            [{"text": "Global Rate %", "style": "success"}, {"text": "Min Withdraw", "style": "success"}],
+            [{"text": "Withdraw Methods", "style": "primary"}, {"text": "Set Notice", "style": "primary"}],
+            [{"text": "Broadcast", "style": "success"}, {"text": "Ban / Unban", "style": "danger"}],
+            [{"text": "Hide / Show", "style": "primary"}, {"text": "Delete Range", "style": "danger"}],
+            [{"text": "Backup DB", "style": "primary"}, {"text": "Full Report", "style": "primary"}],
+            [{"text": "Reset Used", "style": "danger"}, {"text": "Clear Available", "style": "danger"}],
+            [group_btn, radar_btn],
+            [maint_btn, {"text": "Restart Bot", "style": "danger"}],
+            [{"text": "Back to Menu", "style": "danger"}],
         ],
         "resize_keyboard": True,
     }
@@ -330,6 +347,8 @@ class TelegramBotHandler:
         self._last_num_action: dict[int, float] = {}
         self._started_at: float = time.monotonic()
         self._dm_target: dict[int, int] = {}
+        self._withdraw_method: dict[int, str] = {}
+        self._withdraw_amount: dict[int, float] = {}
         self._flood_tracker: dict[int, list[float]] = {}
         self._traffic_tasks: dict[int, asyncio.Task[None]] = {}
         # Maps (admin_chat_id, forwarded_msg_id) -> target_user_id for direct replies
@@ -570,6 +589,54 @@ class TelegramBotHandler:
     def _is_radar_feed_enabled(self) -> bool:
         return self.db.get_setting("radar_group_enabled", "on") != "off"
 
+    def _is_withdraw_method_enabled(self, method: str) -> bool:
+        default_val = "on" if method in ("bKash", "Nagad") else "off"
+        return self.db.get_setting(f"wm_{method}", default_val) == "on"
+
+    def _get_enabled_withdraw_methods(self) -> list[str]:
+        return [m for m in _WITHDRAW_METHODS if self._is_withdraw_method_enabled(m)]
+
+    def _admin_withdraw_methods_keyboard(self) -> dict[str, Any]:
+        rows: list[list[dict[str, Any]]] = []
+        for m in _WITHDRAW_METHODS:
+            on = self._is_withdraw_method_enabled(m)
+            rows.append([
+                {
+                    "text": f"{m}: {'ON' if on else 'OFF'}",
+                    "callback_data": f"wm_toggle:{m}",
+                    "style": "success" if on else "danger",
+                }
+            ])
+        return {"inline_keyboard": rows}
+
+    def _user_withdraw_keyboard(self) -> dict[str, Any]:
+        rows: list[list[dict[str, Any]]] = []
+        for m in self._get_enabled_withdraw_methods():
+            rows.append([{"text": m, "callback_data": f"withdraw_method:{m}", "style": "primary"}])
+        rows.append([{"text": "Cancel", "callback_data": "withdraw_cancel", "style": "danger"}])
+        return {"inline_keyboard": rows}
+
+    def _get_min_withdraw(self) -> float:
+        raw = self.db.get_setting("min_withdraw_bdt", "200")
+        try:
+            val = float(raw)
+            return val if val > 0 else 200.0
+        except ValueError:
+            return 200.0
+
+    def _get_bot_notice(self) -> str:
+        return self.db.get_setting("bot_notice", "").strip()
+
+    def _get_global_rate_pct(self) -> float | None:
+        raw = self.db.get_setting("global_rate_pct", "off").strip().lower()
+        if not raw or raw == "off":
+            return None
+        try:
+            val = float(raw)
+            return val if val >= 0 else None
+        except ValueError:
+            return None
+
     def _admin_kb(self) -> dict[str, Any]:
         return admin_panel_keyboard(
             self._is_maintenance(),
@@ -577,10 +644,14 @@ class TelegramBotHandler:
             self._is_radar_feed_enabled(),
         )
 
-    async def _notify_admins(self, text: str) -> list[tuple[int, int]]:
+    async def _notify_admins(
+        self,
+        text: str,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> list[tuple[int, int]]:
         sent_refs: list[tuple[int, int]] = []
         for aid in self.admin_ids:
-            res = await self.send_message(aid, text)
+            res = await self.send_message(aid, text, reply_markup=reply_markup)
             msg_id = (res or {}).get("result", {}).get("message_id")
             if msg_id:
                 sent_refs.append((aid, int(msg_id)))
@@ -683,7 +754,7 @@ class TelegramBotHandler:
                 return
 
         # Stop any active live-traffic auto-updater when user navigates elsewhere
-        if text not in _TRAFFIC_SERVICES and text not in ("Live Traffic", "/traffic", "All Services"):
+        if text not in _TRAFFIC_SERVICES and text not in ("Live Traffic", "𝗟𝗜𝗩𝗘 𝗥𝗔𝗗𝗔𝗥", "/traffic", "All Services"):
             self._stop_traffic_task(user_id)
 
         # Global navigation / cancel
@@ -695,6 +766,11 @@ class TelegramBotHandler:
                 "awaiting_broadcast",
                 "awaiting_ban_id",
                 "awaiting_set_limit",
+                "awaiting_set_rate",
+                "awaiting_min_withdraw",
+                "awaiting_global_rate",
+                "awaiting_bot_notice",
+                "awaiting_user_balance",
                 "awaiting_user_lookup",
                 "awaiting_dm_target",
                 "awaiting_dm_text",
@@ -729,19 +805,23 @@ class TelegramBotHandler:
             welcome_line = f"👋 Welcome, {display_user}!"
             pad = max(1, (24 - len(welcome_line)) // 2)
             centered_line = (" " * pad) + f"👋 <b>Welcome, {html.escape(display_user)}!</b>"
+            welcome_body = (
+                "╔══════════════════════╗\n"
+                f"{centered_line}\n"
+                "╚══════════════════════╝\n"
+                "━━━━━━━━━━━━━━━━━━━━\n"
+                "🚀 <b>Welcome to Prime Number Bot</b>\n"
+                "⚡ Super Fast OTP Delivery\n"
+                "🔒 100% Secure & Trusted Service\n"
+                "🌍 24/7 Support Available\n"
+                "━━━━━━━━━━━━━━━━━━━━"
+            )
+            notice = self._get_bot_notice()
+            if notice:
+                welcome_body += f"\n\n📢 <b>Notice:</b>\n{html.escape(notice)}"
             await self.send_message(
                 chat_id,
-                (
-                    "╔══════════════════════╗\n"
-                    f"{centered_line}\n"
-                    "╚══════════════════════╝\n"
-                    "━━━━━━━━━━━━━━━━━━━━\n"
-                    "🚀 <b>Welcome to Prime Number Bot</b>\n"
-                    "⚡ Super Fast OTP Delivery\n"
-                    "🔒 100% Secure & Trusted Service\n"
-                    "🌍 24/7 Support Available\n"
-                    "━━━━━━━━━━━━━━━━━━━━"
-                ),
+                welcome_body,
                 reply_markup=user_menu_keyboard(is_admin=is_admin),
             )
             return
@@ -779,6 +859,31 @@ class TelegramBotHandler:
         if state == "awaiting_set_limit" and is_admin:
             self._user_state.pop(user_id, None)
             await self._process_set_limit(chat_id, text)
+            return
+
+        if state == "awaiting_set_rate" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_set_rate(chat_id, text)
+            return
+
+        if state == "awaiting_min_withdraw" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_min_withdraw(chat_id, text)
+            return
+
+        if state == "awaiting_global_rate" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_global_rate(chat_id, text)
+            return
+
+        if state == "awaiting_bot_notice" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_bot_notice(chat_id, text)
+            return
+
+        if state == "awaiting_user_balance" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_user_balance(chat_id, text)
             return
 
         if state == "awaiting_user_lookup" and is_admin:
@@ -850,6 +955,105 @@ class TelegramBotHandler:
                 await self.send_message(
                     chat_id,
                     "⚠️ Support is currently unavailable.",
+                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                )
+            return
+
+        if state == "awaiting_withdraw_amount":
+            method = self._withdraw_method.get(user_id, "bKash")
+            bal = round(self.db.get_user_balance(user_id), 2)
+            min_wd = self._get_min_withdraw()
+            cancel_inline = {"inline_keyboard": [[{"text": "Cancel", "callback_data": "withdraw_cancel", "style": "danger"}]]}
+            try:
+                amt = round(float(text.strip()), 2)
+            except ValueError:
+                await self.send_message(
+                    chat_id,
+                    "⚠️ Invalid amount. Please enter a numeric amount (e.g. <code>200</code>):",
+                    reply_markup=cancel_inline,
+                )
+                return
+            if amt < min_wd:
+                await self.send_message(
+                    chat_id,
+                    f"⚠️ Minimum withdraw is <code>{min_wd:.1f} ৳</code>. Enter an amount >= {min_wd:g}:",
+                    reply_markup=cancel_inline,
+                )
+                return
+            if amt > bal:
+                await self.send_message(
+                    chat_id,
+                    f"⚠️ Insufficient balance. Your balance is <code>{bal:.2f} ৳</code>. Enter a valid amount:",
+                    reply_markup=cancel_inline,
+                )
+                return
+            self._withdraw_amount[user_id] = amt
+            self._user_state[user_id] = "awaiting_withdraw_number"
+            amt_str = f"{amt:.2f}" if round(amt, 2) != round(amt, 1) else f"{amt:.1f}"
+            await self.send_message(
+                chat_id,
+                (
+                    f"💳 <b>{html.escape(method)} Withdrawal</b>\n"
+                    f"💵 <b>Amount:</b> <code>{amt_str} ৳</code>\n\n"
+                    f"📱 Enter your <b>{html.escape(method)} Number / Account ID</b>:"
+                ),
+                reply_markup=cancel_inline,
+            )
+            return
+
+        if state == "awaiting_withdraw_number":
+            self._user_state.pop(user_id, None)
+            method = self._withdraw_method.pop(user_id, "bKash")
+            amt = self._withdraw_amount.pop(user_id, 0.0)
+            account = text.strip()
+            min_wd = self._get_min_withdraw()
+            amt_str = f"{amt:.2f}" if round(amt, 2) != round(amt, 1) else f"{amt:.1f}"
+            if self.admin_ids and amt >= min_wd:
+                wd_id = self.db.create_withdraw_request(user_id, full_name, username, method, amt, account)
+                uname_str = f"@{html.escape(username)}" if username else "no username"
+                bal = round(self.db.get_user_balance(user_id), 2)
+                bal_str = f"{bal:.2f}" if round(bal, 2) != round(bal, 1) else f"{bal:.1f}"
+                admin_kb = {
+                    "inline_keyboard": [
+                        [
+                            {
+                                "text": "✅ Approve",
+                                "callback_data": f"wd_approve:{wd_id}",
+                                "style": "success",
+                            },
+                            {
+                                "text": "❌ Reject",
+                                "callback_data": f"wd_reject:{wd_id}",
+                                "style": "danger",
+                            },
+                        ]
+                    ]
+                }
+                await self._notify_admins(
+                    f"💸 <b>NEW WITHDRAWAL REQUEST #{wd_id}</b>\n\n"
+                    f"👤 <b>Name:</b> {html.escape(full_name)} ({uname_str})\n"
+                    f"🆔 <b>User ID:</b> <code>{user_id}</code>\n"
+                    f"💳 <b>Method:</b> {html.escape(method)}\n"
+                    f"💵 <b>Amount:</b> <code>{amt_str} ৳</code>\n"
+                    f"📱 <b>Account:</b> <code>{html.escape(account)}</code>\n"
+                    f"💰 <b>Current Balance:</b> <code>{bal_str} ৳</code>",
+                    reply_markup=admin_kb,
+                )
+                await self.send_message(
+                    chat_id,
+                    (
+                        "✅ <b>Withdrawal Request Submitted!</b>\n\n"
+                        f"💳 <b>Method:</b> {html.escape(method)}\n"
+                        f"💵 <b>Amount:</b> <code>{amt_str} ৳</code>\n"
+                        f"📱 <b>Account:</b> <code>{html.escape(account)}</code>\n"
+                        "⏳ <b>Status:</b> Pending Admin Approval"
+                    ),
+                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                )
+            else:
+                await self.send_message(
+                    chat_id,
+                    "⚠️ Withdraw is currently unavailable.",
                     reply_markup=user_menu_keyboard(is_admin=is_admin),
                 )
             return
@@ -1001,13 +1205,17 @@ class TelegramBotHandler:
                 return
 
         # User Menu actions
-        if text in ("Get Number", "/number"):
+        if text in ("𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "Get Number", "/number"):
             hidden_services = self.db.get_hidden_services()
             dyn_rows = self.db.get_dynamic_ranges()
             self._user_state[user_id] = "choosing_service"
+            notice = self._get_bot_notice()
+            svc_prompt = "📱 <b>Select a Service:</b>\nChoose which service you want to receive OTP for:"
+            if notice:
+                svc_prompt = f"📢 <b>Notice:</b> {html.escape(notice)}\n\n" + svc_prompt
             await self.send_message(
                 chat_id,
-                "📱 <b>Select a Service:</b>\nChoose which service you want to receive OTP for:",
+                svc_prompt,
                 reply_markup=service_select_keyboard(hidden_services, dyn_rows),
             )
             return
@@ -1017,7 +1225,7 @@ class TelegramBotHandler:
             await self._send_ranges_keyboard(chat_id, user_id, is_admin=is_admin)
             return
 
-        if text in ("Live Traffic", "/traffic"):
+        if text in ("𝗟𝗜𝗩𝗘 𝗥𝗔𝗗𝗔𝗥", "Live Traffic", "/traffic"):
             await self._send_live_traffic(chat_id, user_id)
             return
 
@@ -1036,12 +1244,37 @@ class TelegramBotHandler:
             )
             return
 
-        if text in ("My Profile", "/profile"):
+        if text in ("𝗠𝗬 𝗣𝗥𝗢𝗙𝗜𝗟𝗘", "My Profile", "/profile"):
             self._user_state.pop(user_id, None)
             await self._send_profile(chat_id, user_id, full_name, username, is_admin=is_admin)
             return
 
-        if text in ("Support", "/support"):
+        if text in ("𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪", "Withdraw", "/withdraw"):
+            bal = round(self.db.get_user_balance(user_id), 2)
+            bal_str = f"{bal:.2f}" if round(bal, 2) != round(bal, 1) else f"{bal:.1f}"
+            min_wd = self._get_min_withdraw()
+            total_otp = self.db.get_user_total_otp_count(user_id)
+            enabled = self._get_enabled_withdraw_methods()
+            msg_text = (
+                "➖ ➖ ➖ ➖ ➖ ➖ ➖\n"
+                "《 😞 <b>WITHDRAWAL</b> 》\n"
+                "➖ ➖ ➖ ➖ ➖ ➖ ➖\n"
+                f"👋 Total Otp: <code>{total_otp}</code>\n"
+                "➖ ➖ ➖ ➖ ➖ ➖ ➖\n"
+                f"📅 BALANCE: <code>{bal_str}৳</code>\n"
+                "➖ ➖ ➖ ➖ ➖ ➖ ➖\n"
+                f"🔐 MINIMUM: <code>{min_wd:.1f} ৳</code>\n"
+                "➖ ➖ ➖ ➖ ➖ ➖ ➖\n"
+                + ("SELECT METHOD:" if enabled else "⚠️ <i>All withdraw methods are currently turned OFF by Admin.</i>")
+            )
+            await self.send_message(
+                chat_id,
+                msg_text,
+                reply_markup=self._user_withdraw_keyboard(),
+            )
+            return
+
+        if text in ("𝗦𝗨𝗣𝗣𝗢𝗥𝗧", "Support", "/support"):
             self._user_state[user_id] = "awaiting_support_msg"
             await self.send_message(
                 chat_id,
@@ -1141,6 +1374,36 @@ class TelegramBotHandler:
             await self._handle_stats(chat_id)
             return
 
+        if text == "Daily OTPs" and is_admin:
+            await self._handle_daily_otps(chat_id)
+            return
+
+        if text == "Today Profit" and is_admin:
+            await self._handle_today_profit(chat_id)
+            return
+
+        if text == "Withdraw History" and is_admin:
+            await self._handle_withdraw_history(chat_id)
+            return
+
+        if text == "User Balance" and is_admin:
+            self._user_state[user_id] = "awaiting_user_balance"
+            await self.send_message(
+                chat_id,
+                (
+                    "💰 <b>Adjust User Balance / Bonus</b>\n\n"
+                    "Send <code>User_ID +Amount</code> to add bonus\n"
+                    "Send <code>User_ID -Amount</code> to deduct\n"
+                    "Send <code>User_ID =Amount</code> to set exact balance\n\n"
+                    "Examples:\n"
+                    "<code>123456789 +10</code>\n"
+                    "<code>123456789 -2.5</code>\n"
+                    "<code>123456789 =50</code>"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
         if text == "Users List" and is_admin:
             await self._handle_users_list(chat_id)
             return
@@ -1196,6 +1459,64 @@ class TelegramBotHandler:
             )
             return
 
+        if text == "Set Rate" and is_admin:
+            self._user_state[user_id] = "awaiting_set_rate"
+            await self._send_set_rate_prompt(chat_id)
+            return
+
+        if text == "Global Rate %" and is_admin:
+            self._user_state[user_id] = "awaiting_global_rate"
+            cur_pct = self._get_global_rate_pct()
+            cur_str = f"{cur_pct:g}%" if cur_pct is not None else "OFF (Using Default List)"
+            await self.send_message(
+                chat_id,
+                (
+                    f"📈 <b>Global User Rate Percentage</b>\n"
+                    f"Current: <b>{cur_str}</b>\n\n"
+                    "Send a percentage of MK rate (e.g. <code>50</code> or <code>60</code>)\n"
+                    "Or send <code>reset</code> to restore default country rates:"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text == "Min Withdraw" and is_admin:
+            self._user_state[user_id] = "awaiting_min_withdraw"
+            cur_min = self._get_min_withdraw()
+            await self.send_message(
+                chat_id,
+                (
+                    f"🔐 <b>Minimum Withdraw Limit</b>\n"
+                    f"Current: <b>{cur_min:.1f} ৳</b>\n\n"
+                    "Send new minimum amount (e.g. <code>100</code> or <code>200</code>):"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text == "Set Notice" and is_admin:
+            self._user_state[user_id] = "awaiting_bot_notice"
+            cur_notice = self._get_bot_notice() or "None"
+            await self.send_message(
+                chat_id,
+                (
+                    f"📢 <b>Bot Notice Banner</b>\n"
+                    f"Current: <i>{html.escape(cur_notice)}</i>\n\n"
+                    "Send new notice text (shown on /start &amp; Get Number),\n"
+                    "Or send <code>clear</code> to remove it:"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text == "Withdraw Methods" and is_admin:
+            await self.send_message(
+                chat_id,
+                "💳 <b>Withdraw Payment Methods</b>\nTap any method below to turn it <b>ON</b> or <b>OFF</b>:",
+                reply_markup=self._admin_withdraw_methods_keyboard(),
+            )
+            return
+
         if text == "Hide / Show" and is_admin:
             self._user_state[user_id] = "admin_hide_pick_service"
             await self.send_message(
@@ -1221,11 +1542,12 @@ class TelegramBotHandler:
                 f"💾 Prime Bot DB Backup | Users: {stats['total_users']} | SMS: {stats['total_messages']}"
             )
             ok = await self.send_document(chat_id, self.db.db_path, caption=caption)
-            if not ok:
+            txt_ok = await self._send_txt_backup(chat_id)
+            if not ok and not txt_ok:
                 await self.send_message(
                     chat_id,
-                    "❌ Failed to export database file.",
-                    reply_markup=admin_panel_keyboard(self._is_maintenance()),
+                    "❌ Failed to export database backup files.",
+                    reply_markup=self._admin_kb(),
                 )
             return
 
@@ -1375,6 +1697,209 @@ class TelegramBotHandler:
 
         if data == "noop":
             await self.answer_callback(cb_id)
+            return
+
+        if data.startswith("wm_toggle:") and self._is_admin(user_id):
+            method = data.split(":", 1)[1]
+            if method in _WITHDRAW_METHODS:
+                cur = self._is_withdraw_method_enabled(method)
+                new_val = "off" if cur else "on"
+                self.db.set_setting(f"wm_{method}", new_val)
+                await self.answer_callback(cb_id, f"{method}: {new_val.upper()}")
+                if message_id:
+                    await self.edit_message_text(
+                        chat_id,
+                        message_id,
+                        "💳 <b>Withdraw Payment Methods</b>\nTap any method below to turn it <b>ON</b> or <b>OFF</b>:",
+                        reply_markup=self._admin_withdraw_methods_keyboard(),
+                    )
+            else:
+                await self.answer_callback(cb_id)
+            return
+
+        if data == "withdraw_cancel":
+            self._user_state.pop(user_id, None)
+            self._withdraw_method.pop(user_id, None)
+            self._withdraw_amount.pop(user_id, None)
+            await self.answer_callback(cb_id, "Cancelled")
+            if message_id:
+                await self.edit_message_text(chat_id, message_id, "❌ Withdrawal cancelled.")
+            return
+
+        if data.startswith("withdraw_method:"):
+            method = data.split(":", 1)[1]
+            if not self._is_withdraw_method_enabled(method):
+                await self.answer_callback(
+                    cb_id,
+                    f"⚠️ {method} is currently turned OFF by Admin.",
+                    show_alert=True,
+                )
+                return
+            bal = round(self.db.get_user_balance(user_id), 2)
+            min_wd = self._get_min_withdraw()
+            if bal < min_wd:
+                await self.answer_callback(
+                    cb_id,
+                    f"⚠️ Minimum withdraw is {min_wd:.1f} ৳. Your balance: {bal:.1f} ৳",
+                    show_alert=True,
+                )
+                return
+            self._withdraw_method[user_id] = method
+            self._user_state[user_id] = "awaiting_withdraw_amount"
+            await self.answer_callback(cb_id)
+            bal_str = f"{bal:.2f}" if round(bal, 2) != round(bal, 1) else f"{bal:.1f}"
+            cancel_inline = {"inline_keyboard": [[{"text": "Cancel", "callback_data": "withdraw_cancel", "style": "danger"}]]}
+            prompt_text = (
+                f"💳 <b>{html.escape(method)} Withdrawal</b>\n\n"
+                f"💰 <b>Available Balance:</b> <code>{bal_str} ৳</code>\n"
+                f"🔐 <b>Minimum Withdraw:</b> <code>{min_wd:.1f} ৳</code>\n\n"
+                "✏️ Enter the <b>Amount</b> you want to withdraw (e.g. <code>200</code>):"
+            )
+            if message_id:
+                await self.edit_message_text(chat_id, message_id, prompt_text, reply_markup=cancel_inline)
+            else:
+                await self.send_message(chat_id, prompt_text, reply_markup=cancel_inline)
+            return
+
+        if data.startswith("wd_approve:") and self._is_admin(user_id):
+            parts = data.split(":")
+            if len(parts) == 2 and parts[1].isdigit():
+                wd_id = int(parts[1])
+                req = self.db.get_withdraw_request(wd_id)
+                if not req:
+                    await self.answer_callback(cb_id, "⚠️ Request not found.", show_alert=True)
+                    return
+                if req["status"] != "pending":
+                    await self.answer_callback(cb_id, f"⚠️ Already {req['status']}!", show_alert=True)
+                    return
+                target_uid = int(req["user_id"])
+                amt = float(req["amount_bdt"])
+                method = str(req["method"])
+                cur_bal = round(self.db.get_user_balance(target_uid), 2)
+                if cur_bal < amt:
+                    await self.answer_callback(
+                        cb_id,
+                        f"⚠️ User balance ({cur_bal:.2f} ৳) is lower than {amt:.2f} ৳!",
+                        show_alert=True,
+                    )
+                    return
+                if not self.db.resolve_withdraw_request(wd_id, "approved"):
+                    await self.answer_callback(cb_id, "⚠️ Already processed!", show_alert=True)
+                    return
+                new_bal = self.db.adjust_user_balance(target_uid, "add", -amt)
+                rem = round(new_bal or 0.0, 2)
+                amt_str = f"{amt:.2f}" if round(amt, 2) != round(amt, 1) else f"{amt:.1f}"
+                rem_str = f"{rem:.2f}" if round(rem, 2) != round(rem, 1) else f"{rem:.1f}"
+                await self.answer_callback(cb_id, "✅ Approved & deducted!")
+                orig_text = msg.get("text") or f"💸 Withdrawal Request #{wd_id}"
+                if message_id:
+                    await self.edit_message_text(
+                        chat_id,
+                        message_id,
+                        f"{html.escape(orig_text)}\n\n✅ <b>APPROVED</b> (Remaining: <code>{rem_str} ৳</code>)",
+                    )
+                await self.send_message(
+                    target_uid,
+                    (
+                        "✅ <b>Withdrawal Approved!</b>\n\n"
+                        f"💳 <b>Method:</b> {html.escape(method)}\n"
+                        f"💵 <b>Amount:</b> <code>{amt_str} ৳</code>\n"
+                        f"💰 <b>Remaining Balance:</b> <code>{rem_str} ৳</code>"
+                    ),
+                )
+            elif len(parts) == 4 and parts[1].isdigit():
+                target_uid = int(parts[1])
+                amt = float(parts[2])
+                method = parts[3]
+                cur_bal = round(self.db.get_user_balance(target_uid), 2)
+                if cur_bal < amt:
+                    await self.answer_callback(
+                        cb_id,
+                        f"⚠️ User balance ({cur_bal:.2f} ৳) is lower than {amt:.2f} ৳!",
+                        show_alert=True,
+                    )
+                    return
+                new_bal = self.db.adjust_user_balance(target_uid, "add", -amt)
+                rem = round(new_bal or 0.0, 2)
+                amt_str = f"{amt:.2f}" if round(amt, 2) != round(amt, 1) else f"{amt:.1f}"
+                rem_str = f"{rem:.2f}" if round(rem, 2) != round(rem, 1) else f"{rem:.1f}"
+                await self.answer_callback(cb_id, "✅ Approved & deducted!")
+                orig_text = msg.get("text") or "💸 Withdrawal Request"
+                if message_id:
+                    await self.edit_message_text(
+                        chat_id,
+                        message_id,
+                        f"{html.escape(orig_text)}\n\n✅ <b>APPROVED</b> (Remaining: <code>{rem_str} ৳</code>)",
+                    )
+                await self.send_message(
+                    target_uid,
+                    (
+                        "✅ <b>Withdrawal Approved!</b>\n\n"
+                        f"💳 <b>Method:</b> {html.escape(method)}\n"
+                        f"💵 <b>Amount:</b> <code>{amt_str} ৳</code>\n"
+                        f"💰 <b>Remaining Balance:</b> <code>{rem_str} ৳</code>"
+                    ),
+                )
+            else:
+                await self.answer_callback(cb_id)
+            return
+
+        if data.startswith("wd_reject:") and self._is_admin(user_id):
+            parts = data.split(":")
+            if len(parts) == 2 and parts[1].isdigit():
+                wd_id = int(parts[1])
+                req = self.db.get_withdraw_request(wd_id)
+                if not req:
+                    await self.answer_callback(cb_id, "⚠️ Request not found.", show_alert=True)
+                    return
+                if not self.db.resolve_withdraw_request(wd_id, "rejected"):
+                    await self.answer_callback(cb_id, f"⚠️ Already {req['status']}!", show_alert=True)
+                    return
+                target_uid = int(req["user_id"])
+                amt = float(req["amount_bdt"])
+                method = str(req["method"])
+                amt_str = f"{amt:.2f}" if round(amt, 2) != round(amt, 1) else f"{amt:.1f}"
+                await self.answer_callback(cb_id, "❌ Rejected")
+                orig_text = msg.get("text") or f"💸 Withdrawal Request #{wd_id}"
+                if message_id:
+                    await self.edit_message_text(
+                        chat_id,
+                        message_id,
+                        f"{html.escape(orig_text)}\n\n❌ <b>REJECTED</b>",
+                    )
+                await self.send_message(
+                    target_uid,
+                    (
+                        "❌ <b>Withdrawal Rejected</b>\n\n"
+                        f"💳 <b>Method:</b> {html.escape(method)}\n"
+                        f"💵 <b>Amount:</b> <code>{amt_str} ৳</code>\n"
+                        "💬 Please contact <b>Support</b> if you have questions."
+                    ),
+                )
+            elif len(parts) == 4 and parts[1].isdigit():
+                target_uid = int(parts[1])
+                amt = float(parts[2])
+                method = parts[3]
+                amt_str = f"{amt:.2f}" if round(amt, 2) != round(amt, 1) else f"{amt:.1f}"
+                await self.answer_callback(cb_id, "❌ Rejected")
+                orig_text = msg.get("text") or "💸 Withdrawal Request"
+                if message_id:
+                    await self.edit_message_text(
+                        chat_id,
+                        message_id,
+                        f"{html.escape(orig_text)}\n\n❌ <b>REJECTED</b>",
+                    )
+                await self.send_message(
+                    target_uid,
+                    (
+                        "❌ <b>Withdrawal Rejected</b>\n\n"
+                        f"💳 <b>Method:</b> {html.escape(method)}\n"
+                        f"💵 <b>Amount:</b> <code>{amt_str} ৳</code>\n"
+                        "💬 Please contact <b>Support</b> if you have questions."
+                    ),
+                )
+            else:
+                await self.answer_callback(cb_id)
             return
 
         if data == "change_same_range":
@@ -1844,34 +2369,21 @@ class TelegramBotHandler:
         uname_str = f"@{html.escape(username)}" if username else "-"
         active_reqs = self.db.get_user_active_mk_requests(user_id)
         limit = self.db.get_user_number_limit(user_id)
+        balance = self.db.get_user_balance(user_id)
+        today_otp = self.db.get_user_today_otp_count(user_id)
         now = int(time.time())
 
-        if active_reqs:
-            latest = active_reqs[0]
-            msgs = self.db.get_messages_for_number(latest["number"], limit=10)
-            flag, c_disp = format_country_with_flag(latest["country"])
-            num_str = f"{flag} <code>+{html.escape(latest['number'])}</code> (<i>{html.escape(c_disp)}</i>)"
-            sms_count = len(msgs)
-        else:
-            current = self.db.get_user_number(user_id)
-            if current:
-                msgs = self.db.get_messages_for_number(current["number"], limit=10)
-                num_str = f"<code>{html.escape(current['number'])}</code> (<i>{html.escape(current['range_name'])}</i>)"
-                sms_count = len(msgs)
-            else:
-                num_str = "None"
-                sms_count = 0
-
+        bal_str = f"{balance:g}" if round(balance, 2) == round(balance, 1) else f"{balance:.2f}"
         lines = [
             "╔══════════════════════╗",
-            "  👤 <b>MY PROFILE</b>",
+            "  👤 <b>MY ACCOUNT PROFILE</b>",
             "╚══════════════════════╝",
             "",
             f"🪪 <b>Name:</b> {html.escape(full_name)}",
             f"🔗 <b>Username:</b> {uname_str}",
             f"🆔 <b>User ID:</b> <code>{user_id}</code>",
-            f"📞 <b>Active Number:</b> {num_str}",
-            f"📩 <b>Recent SMS Count:</b> <code>{sms_count}</code>",
+            f"💰 <b>Balance:</b> <code>{bal_str}</code>",
+            f"📱 <b>Today OTP:</b> <code>{today_otp}</code>",
             f"📊 <b>Active Limit:</b> <code>{len(active_reqs)}/{limit}</code>",
         ]
 
@@ -1899,7 +2411,7 @@ class TelegramBotHandler:
     ) -> None:
         last_text = initial_text
         while self._user_state.get(user_id) == "viewing_profile":
-            await asyncio.sleep(2)
+            await asyncio.sleep(1)
             if self._user_state.get(user_id) != "viewing_profile":
                 break
             if not self.db.get_user_active_mk_requests(user_id):
@@ -2270,6 +2782,373 @@ class TelegramBotHandler:
             chat_id,
             "\n".join(lines),
             reply_markup=admin_panel_keyboard(self._is_maintenance()),
+        )
+
+    async def _handle_daily_otps(self, chat_id: int) -> None:
+        rows = self.db.get_daily_user_otp_stats(limit=25)
+        if not rows:
+            await self.send_message(
+                chat_id,
+                "📊 No user OTP data recorded yet.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        total_today = sum(r["today_otps"] for r in rows)
+        total_yest = sum(r["yesterday_otps"] for r in rows)
+        lines = [
+            "📊 <b>Daily User OTP Report (BDT)</b>",
+            f"• Today Total: <b>{total_today}</b> | Yesterday Total: <b>{total_yest}</b>\n",
+        ]
+        for idx, r in enumerate(rows, start=1):
+            uname = f"@{html.escape(r['username'])}" if r.get("username") else "-"
+            bal = float(r.get("balance_bdt") or 0.0)
+            bal_str = f"{bal:g}" if round(bal, 2) == round(bal, 1) else f"{bal:.2f}"
+            lines.append(
+                f"{idx}. <b>{html.escape(r.get('full_name') or 'User')}</b> ({uname}) "
+                f"[<code>{r['user_id']}</code>]\n"
+                f"   Today: <b>{r['today_otps']}</b> | Yest: <b>{r['yesterday_otps']}</b> | "
+                f"All: <b>{r['total_otps']}</b> | Bal: <b>{bal_str} tk</b>"
+            )
+        await self.send_message(chat_id, "\n".join(lines), reply_markup=self._admin_kb())
+
+    async def send_midnight_daily_report(self, date_label: str, day_start: int, day_end: int) -> None:
+        if not self.admin_ids:
+            return
+        rep = self.db.get_daily_summary_report(day_start, day_end)
+        lines = [
+            "╔══════════════════════╗",
+            f"  📊 <b>DAILY REPORT ({html.escape(date_label)})</b>",
+            "╚══════════════════════╝",
+            "",
+            f"📱 <b>Total OTPs:</b> <code>{rep['total_otps']}</code>",
+            f"💵 <b>MK Total:</b> <code>{rep['mk_total_bdt']:.2f} ৳</code>",
+            f"👤 <b>User Paid:</b> <code>{rep['user_total_bdt']:.2f} ৳</code>",
+            f"💰 <b>Net Benefit:</b> <code>{rep['profit_bdt']:.2f} ৳</code>",
+        ]
+        users = rep.get("users") or []
+        if users:
+            lines.append("\n👥 <b>Per-User Breakdown:</b>")
+            for idx, u in enumerate(users, start=1):
+                uname = f"@{html.escape(u['username'])}" if u.get("username") else "-"
+                earned = float(u.get("earned_bdt") or 0.0)
+                bal = float(u.get("balance_bdt") or 0.0)
+                lines.append(
+                    f"{idx}. <b>{html.escape(u.get('full_name') or 'User')}</b> ({uname}) "
+                    f"[<code>{u['user_id']}</code>]\n"
+                    f"   OTPs: <b>{u['otps']}</b> | Earned: <b>{earned:.2f} ৳</b> | Bal: <b>{bal:.2f} ৳</b>"
+                )
+        else:
+            lines.append("\n<i>No user OTPs recorded on this day.</i>")
+
+        text = "\n".join(lines)
+        if len(text) > 3950:
+            text = text[:3900] + "\n\n<i>... (truncated)</i>"
+        await self._notify_admins(text)
+
+    async def _handle_today_profit(self, chat_id: int) -> None:
+        bdt = datetime.timezone(datetime.timedelta(hours=6))
+        now_bdt = datetime.datetime.now(bdt)
+        day_start = int(now_bdt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        day_end = int(time.time()) + 1
+        rep = self.db.get_daily_summary_report(day_start, day_end)
+        lines = [
+            "╔══════════════════════╗",
+            f"  📈 <b>TODAY PROFIT ({now_bdt.strftime('%Y-%m-%d')})</b>",
+            "╚══════════════════════╝",
+            "",
+            f"📱 <b>Today OTPs:</b> <code>{rep['total_otps']}</code>",
+            f"💵 <b>MK Total:</b> <code>{rep['mk_total_bdt']:.2f} ৳</code>",
+            f"👤 <b>User Paid:</b> <code>{rep['user_total_bdt']:.2f} ৳</code>",
+            f"💰 <b>Net Benefit:</b> <code>{rep['profit_bdt']:.2f} ৳</code>",
+        ]
+        users = rep.get("users") or []
+        if users:
+            lines.append("\n👥 <b>Top Users Today:</b>")
+            for idx, u in enumerate(users[:10], start=1):
+                uname = f"@{html.escape(u['username'])}" if u.get("username") else "-"
+                earned = float(u.get("earned_bdt") or 0.0)
+                lines.append(
+                    f"{idx}. <b>{html.escape(u.get('full_name') or 'User')}</b> ({uname}) — "
+                    f"<b>{u['otps']} OTP</b> (<b>{earned:.2f} ৳</b>)"
+                )
+        await self.send_message(chat_id, "\n".join(lines), reply_markup=self._admin_kb())
+
+    async def _handle_withdraw_history(self, chat_id: int) -> None:
+        totals = self.db.get_withdraw_totals()
+        pending = self.db.list_withdraw_requests(status="pending", limit=10)
+        recent = self.db.list_withdraw_requests(limit=15)
+
+        summary = (
+            "╔══════════════════════╗\n"
+            "  💳 <b>WITHDRAW HISTORY</b>\n"
+            "╚══════════════════════╝\n\n"
+            f"⏳ <b>Pending:</b> <code>{totals['pending_count']}</code> (<code>{totals['pending_bdt']:.2f} ৳</code>)\n"
+            f"📅 <b>Today Paid:</b> <code>{totals['today_paid_bdt']:.2f} ৳</code>\n"
+            f"🗓 <b>This Month Paid:</b> <code>{totals['month_paid_bdt']:.2f} ৳</code>\n"
+            f"💰 <b>All-Time Paid:</b> <code>{totals['all_paid_bdt']:.2f} ৳</code>"
+        )
+        if recent:
+            summary += "\n\n📜 <b>Recent Requests:</b>"
+            for r in recent[:10]:
+                icon = "⏳" if r["status"] == "pending" else ("✅" if r["status"] == "approved" else "❌")
+                summary += (
+                    f"\n{icon} <b>#{r['id']}</b> | <code>{r['user_id']}</code> | "
+                    f"{html.escape(r['method'])} | <b>{float(r['amount_bdt']):.1f} ৳</b>"
+                )
+        await self.send_message(chat_id, summary, reply_markup=self._admin_kb())
+
+        for r in pending[:5]:
+            uname = f"@{html.escape(r['username'])}" if r.get("username") else "-"
+            kb = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Approve", "callback_data": f"wd_approve:{r['id']}", "style": "success"},
+                        {"text": "❌ Reject", "callback_data": f"wd_reject:{r['id']}", "style": "danger"},
+                    ]
+                ]
+            }
+            await self.send_message(
+                chat_id,
+                (
+                    f"⏳ <b>Pending Withdraw #{r['id']}</b>\n"
+                    f"👤 {html.escape(r.get('full_name') or 'User')} ({uname}) [<code>{r['user_id']}</code>]\n"
+                    f"💳 {html.escape(r['method'])} | 💵 <b>{float(r['amount_bdt']):.1f} ৳</b> | "
+                    f"📱 <code>{html.escape(r['account'])}</code>"
+                ),
+                reply_markup=kb,
+            )
+
+    async def _process_min_withdraw(self, chat_id: int, raw: str) -> None:
+        try:
+            val = round(float(raw.strip()), 2)
+            if val <= 0:
+                raise ValueError
+        except ValueError:
+            await self.send_message(chat_id, "⚠️ Invalid amount. Example: <code>200</code>", reply_markup=self._admin_kb())
+            return
+        self.db.set_setting("min_withdraw_bdt", f"{val:g}")
+        await self.send_message(
+            chat_id,
+            f"✅ Minimum Withdraw updated to <b>{val:.1f} ৳</b>.",
+            reply_markup=self._admin_kb(),
+        )
+
+    async def _process_global_rate(self, chat_id: int, raw: str) -> None:
+        val_raw = raw.strip().lower()
+        if val_raw in ("reset", "off"):
+            self.db.set_setting("global_rate_pct", "off")
+            await self.send_message(
+                chat_id,
+                "♻️ Global Rate % turned <b>OFF</b>. Restored default country rates.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+        try:
+            pct = round(float(val_raw.rstrip("%")), 2)
+            if pct < 0 or pct > 100:
+                raise ValueError
+        except ValueError:
+            await self.send_message(
+                chat_id,
+                "⚠️ Enter a valid percentage (0–100) or <code>reset</code>.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+        self.db.set_setting("global_rate_pct", f"{pct:g}")
+        await self.send_message(
+            chat_id,
+            f"✅ Global User Rate set to <b>{pct:g}%</b> of MK rate (custom per-range overrides still apply).",
+            reply_markup=self._admin_kb(),
+        )
+
+    async def _process_bot_notice(self, chat_id: int, raw: str) -> None:
+        txt = raw.strip()
+        if txt.lower() in ("clear", "off", "none"):
+            self.db.set_setting("bot_notice", "")
+            await self.send_message(chat_id, "🗑 Bot notice cleared.", reply_markup=self._admin_kb())
+            return
+        self.db.set_setting("bot_notice", txt)
+        await self.send_message(
+            chat_id,
+            f"✅ Bot notice updated:\n\n📢 {html.escape(txt)}",
+            reply_markup=self._admin_kb(),
+        )
+
+    async def _send_txt_backup(self, chat_id: int) -> bool:
+        bdt = datetime.timezone(datetime.timedelta(hours=6))
+        now_str = datetime.datetime.now(bdt).strftime("%Y-%m-%d %H:%M:%S BDT")
+        stats = self.db.get_stats()
+        users = self.db.list_users(limit=5000)
+        wd_rows = self.db.list_withdraw_requests(limit=200)
+        wd_totals = self.db.get_withdraw_totals()
+        custom_rates = self.db.get_custom_user_rates()
+
+        lines = [
+            "========================================",
+            "PRIME NUMBER BOT - TEXT BACKUP",
+            f"Generated: {now_str}",
+            "========================================",
+            f"Total Users: {stats['total_users']}",
+            f"Total SMS: {stats['total_messages']}",
+            f"Pending Withdraw: {wd_totals['pending_count']} ({wd_totals['pending_bdt']:.2f} BDT)",
+            f"All-Time Paid: {wd_totals['all_paid_bdt']:.2f} BDT",
+            f"Min Withdraw: {self._get_min_withdraw():.1f} BDT",
+            f"Global Rate %: {self.db.get_setting('global_rate_pct', 'off')}",
+            f"Notice: {self._get_bot_notice() or 'None'}",
+            "",
+            "--- USERS (ID | Name | Username | Balance BDT | Limit | Banned) ---",
+        ]
+        for u in users:
+            uname = f"@{u['username']}" if u.get("username") else "-"
+            bal = float(u.get("balance_bdt") or 0.0)
+            lines.append(
+                f"{u['user_id']} | {u.get('full_name') or 'User'} | {uname} | "
+                f"{bal:.2f} BDT | Limit:{u.get('number_limit') or 1} | Banned:{u.get('is_banned') or 0}"
+            )
+
+        if custom_rates:
+            lines.append("")
+            lines.append("--- CUSTOM USER RATES ---")
+            for k, v in sorted(custom_rates.items()):
+                lines.append(f"{k}: {v:.2f} BDT")
+
+        if wd_rows:
+            lines.append("")
+            lines.append("--- WITHDRAW REQUESTS (ID | UserID | Method | Amount | Account | Status) ---")
+            for r in wd_rows:
+                lines.append(
+                    f"#{r['id']} | {r['user_id']} | {r['method']} | {float(r['amount_bdt']):.2f} BDT | "
+                    f"{r['account']} | {r['status']}"
+                )
+
+        tmp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                prefix="prime_bot_backup_",
+                suffix=".txt",
+                encoding="utf-8",
+                delete=False,
+            ) as fp:
+                fp.write("\n".join(lines))
+                tmp_path = fp.name
+            return await self.send_document(
+                chat_id,
+                tmp_path,
+                caption=f"📄 Prime Bot TXT Backup ({now_str})",
+            )
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+
+    async def _process_user_balance(self, chat_id: int, raw: str) -> None:
+        parts = raw.strip().split()
+        if len(parts) != 2 or not parts[0].isdigit():
+            await self.send_message(
+                chat_id,
+                "⚠️ Format: <code>User_ID +10</code>, <code>User_ID -5</code>, or <code>User_ID =50</code>",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        target_uid = int(parts[0])
+        expr = parts[1].strip()
+        try:
+            if expr.startswith("="):
+                mode = "set"
+                amount = float(expr[1:])
+            else:
+                mode = "add"
+                amount = float(expr)
+        except ValueError:
+            await self.send_message(
+                chat_id,
+                "⚠️ Invalid amount. Example: <code>123456789 +10</code>",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        new_bal = self.db.adjust_user_balance(target_uid, mode, amount)
+        if new_bal is None:
+            await self.send_message(
+                chat_id,
+                f"❌ User <code>{target_uid}</code> not found in database.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        bal_str = f"{new_bal:g}" if round(new_bal, 2) == round(new_bal, 1) else f"{new_bal:.2f}"
+        await self.send_message(
+            chat_id,
+            f"✅ Updated balance for <code>{target_uid}</code>.\n💰 New Balance: <b>{bal_str} tk</b>",
+            reply_markup=self._admin_kb(),
+        )
+        if mode == "add" and amount > 0:
+            amt_str = f"{amount:g}" if round(amount, 2) == round(amount, 1) else f"{amount:.2f}"
+            await self.send_message(
+                target_uid,
+                f"🎁 <b>Bonus Added!</b>\nAdmin added <b>+{amt_str} tk</b> to your balance.\n💰 Balance: <b>{bal_str} tk</b>",
+            )
+
+    async def _send_set_rate_prompt(self, chat_id: int) -> None:
+        custom = self.db.get_custom_user_rates()
+        lines = ["💱 <b>User Per-OTP Rates</b>\n"]
+        for rcode, (mk_bdt, _usd) in sorted(RANGE_RATES.items()):
+            default_rate = get_default_user_rate(rcode)
+            eff = custom.get(rcode, default_rate)
+            tag = " ✏️" if rcode in custom else ""
+            lines.append(f"• <code>{rcode}</code> → <b>{eff:g} tk</b> (MK {mk_bdt:g}){tag}")
+        lines.append(
+            "\nSend <code>RANGE_CODE RATE</code> to override (e.g. <code>393XXX 0.25</code>)\n"
+            "Or <code>RANGE_CODE reset</code> to restore default rate."
+        )
+        text = "\n".join(lines)
+        if len(text) > 3900:
+            text = text[:3850] + "\n..."
+        await self.send_message(chat_id, text, reply_markup=cancel_keyboard())
+
+    async def _process_set_rate(self, chat_id: int, raw: str) -> None:
+        parts = raw.strip().split()
+        if len(parts) != 2:
+            await self.send_message(
+                chat_id,
+                "⚠️ Format: <code>RANGE_CODE RATE</code> (e.g. <code>IT_2 0.8</code>) or <code>IT_2 reset</code>",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        rcode = parts[0].upper()
+        val_raw = parts[1].lower()
+        if val_raw == "reset":
+            self.db.set_custom_user_rate(rcode, None)
+            await self.send_message(
+                chat_id,
+                f"♻️ Reset <code>{html.escape(rcode)}</code> to default half MK rate.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        try:
+            rate_bdt = float(val_raw)
+            if rate_bdt < 0:
+                raise ValueError
+        except ValueError:
+            await self.send_message(
+                chat_id,
+                "⚠️ Invalid rate amount.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        self.db.set_custom_user_rate(rcode, rate_bdt)
+        await self.send_message(
+            chat_id,
+            f"✅ User OTP rate for <code>{html.escape(rcode)}</code> set to <b>{rate_bdt:g} tk</b>.",
+            reply_markup=self._admin_kb(),
         )
 
     @staticmethod

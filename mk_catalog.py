@@ -303,3 +303,61 @@ def get_rate_for_number(range_code: str = "", number: str = "") -> tuple[float, 
         if best_prefix:
             return best_rate
     return (0.0, 0.0)
+
+
+DEFAULT_USER_RATES: dict[str, float] = {
+    "393XXX": 0.16,
+    "855XXX": 0.60,
+    "251XXX": 0.60,
+    "2519XXX": 0.00,
+    "963XXX": 0.80,
+    "9639XXX": 0.80,
+    "255XXX": 1.00,
+    "2491XXX": 0.50,
+    "2977XXX": 0.50,
+    "233XXX": 0.60,
+    "237XXX": 0.40,
+    "237": 0.40,
+    "2588XXX": 0.56,
+    "9779XXX": 0.50,
+    "2246": 0.60,
+    "2246XXX": 0.60,
+    "3752XXX": 0.60,
+    "2126XXX": 0.60,
+    "9596XXX": 0.60,
+    "5939XXX": 0.60,
+    "961XXX": 0.60,
+    "2222XXX": 0.60,
+    "937XXX": 0.60,
+    "601XXX": 0.60,
+    "2290XXX": 0.50,
+    "9647XXX": 0.50,
+    "919XXX": 0.34,
+    "260XXX": 0.45,
+    "2652XXX": 0.60,
+    "2189XXX": 0.50,
+    "2449XXX": 0.60,
+    "223XXX": 0.50,
+    "79XXX": 0.45,
+    "9989XXX": 0.50,
+}
+
+
+def get_default_user_rate(range_code: str = "", number: str = "") -> float:
+    """Return configured default user BDT rate per OTP (fallback: half of MK rate)."""
+    rc = str(range_code or "").strip().upper()
+    if rc in DEFAULT_USER_RATES:
+        return DEFAULT_USER_RATES[rc]
+    digits = str(number or "").strip().lstrip("+")
+    if digits:
+        best_prefix = ""
+        best_rate = -1.0
+        for code, rate in DEFAULT_USER_RATES.items():
+            prefix = code.rstrip("X")
+            if prefix and digits.startswith(prefix) and len(prefix) > len(best_prefix):
+                best_prefix = prefix
+                best_rate = rate
+        if best_prefix and best_rate >= 0.0:
+            return best_rate
+    mk_bdt, _ = get_rate_for_number(rc, number)
+    return round(mk_bdt / 2.0, 2)

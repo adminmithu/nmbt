@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -25,7 +26,7 @@ from formatter import (
     format_radar_feed_message,
     format_user_otp_message,
 )
-from mk_catalog import format_country_with_flag, get_rate_for_number
+from mk_catalog import format_country_with_flag, get_default_user_rate, get_rate_for_number
 from mk_client import MKNetworkError
 
 load_dotenv()
@@ -87,7 +88,17 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
         country = str(item.get("country") or req_info["country"])
         svc = str(req_info["service_name"] or "Service")
 
-        rate_bdt, rate_usd = get_rate_for_number(req_info.get("range_code", ""), num)
+        range_code = str(req_info.get("range_code", "") or "")
+        rate_bdt, rate_usd = get_rate_for_number(range_code, num)
+        global_pct_raw = db.get_setting("global_rate_pct", "off").strip().lower()
+        if global_pct_raw not in ("", "off"):
+            try:
+                default_user_bdt = round(rate_bdt * float(global_pct_raw) / 100.0, 2)
+            except ValueError:
+                default_user_bdt = get_default_user_rate(range_code, num)
+        else:
+            default_user_bdt = get_default_user_rate(range_code, num)
+        user_earn = db.get_effective_user_rate(range_code, default_user_bdt)
         db.save_message(
             number=num,
             source=svc,
@@ -97,6 +108,8 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
             range_name=country,
             rate_bdt=rate_bdt,
             rate_usd=rate_usd,
+            user_id=int(req_info["user_id"]),
+            user_earned_bdt=user_earn,
         )
 
         payload = {
@@ -113,7 +126,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                 await bot.send_message(
                     req_info["user_id"],
                     user_text,
-                    reply_markup=user_otp_inline_keyboard(final_otp),
+                    reply_markup=user_otp_inline_keyboard(final_otp, added_tk=user_earn),
                 )
             except Exception as exc:
                 logger.warning("Failed to deliver OTP to user %s: %s", req_info["user_id"], exc)
@@ -336,6 +349,7 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
     import time
 
     seen_radar: OrderedDict[str, None] = OrderedDict()
+    recent_demo_codes: OrderedDict[str, None] = OrderedDict()
     last_sent_combo: dict[tuple[str, str], float] = {}
     seeded = False
     thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
@@ -381,7 +395,7 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                         sent_this_tick.add(combo)
                         last_sent_combo[combo] = now_mono
 
-                        text, rng_code = format_radar_feed_message(it)
+                        text, rng_code = format_radar_feed_message(it, recent_codes=recent_demo_codes)
                         markup = radar_group_inline_keyboard(rng_code, bot.bot_username)
                         await bot.send_message(
                             TELEGRAM_LOG_CHAT_ID,
@@ -399,6 +413,27 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _daily_midnight_report_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
+    """Send daily OTP, payout & profit report to Admins every night at 12:00 AM BDT (UTC+6)."""
+    bdt = datetime.timezone(datetime.timedelta(hours=6))
+    while not stop_event.is_set():
+        try:
+            now_bdt = datetime.datetime.now(bdt)
+            if now_bdt.hour == 0 and now_bdt.minute < 15:
+                yest_date = str((now_bdt - datetime.timedelta(days=1)).date())
+                if db.get_setting("last_daily_report_bdt_date", "") != yest_date:
+                    day_end = int(now_bdt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+                    day_start = day_end - 86400
+                    await bot.send_midnight_daily_report(yest_date, day_start, day_end)
+                    db.set_setting("last_daily_report_bdt_date", yest_date)
+        except Exception as exc:
+            logger.warning("Daily midnight report error: %s", exc)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=30)
         except asyncio.TimeoutError:
             pass
 
@@ -453,16 +488,17 @@ async def lifespan(app: FastAPI):
         mk_poll_task = asyncio.create_task(_supervise("mk_status_poll", lambda: _mk_status_poll_loop(bot, stop_event)))
         mk_monitor_task = asyncio.create_task(_supervise("mk_monitor", lambda: _mk_monitor_loop(bot, stop_event)))
         radar_task = asyncio.create_task(_supervise("mk_radar_forward", lambda: _mk_radar_forward_loop(bot, stop_event)))
-        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task):
+        daily_report_task = asyncio.create_task(_supervise("daily_midnight_report", lambda: _daily_midnight_report_loop(bot, stop_event)))
+        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task):
             task.add_done_callback(_on_task_done)
 
         try:
             yield
         finally:
             stop_event.set()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task):
                 task.cancel()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task):
                 try:
                     await task
                 except asyncio.CancelledError:

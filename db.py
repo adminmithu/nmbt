@@ -48,7 +48,8 @@ class BotDatabase:
                     first_seen INTEGER NOT NULL,
                     last_seen INTEGER NOT NULL,
                     is_banned INTEGER NOT NULL DEFAULT 0,
-                    number_limit INTEGER NOT NULL DEFAULT 1
+                    number_limit INTEGER NOT NULL DEFAULT 1,
+                    balance_bdt REAL NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS settings (
@@ -111,6 +112,24 @@ class BotDatabase:
                     updated_at INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS custom_user_rates (
+                    range_code TEXT PRIMARY KEY,
+                    rate_bdt REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS withdraw_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    full_name TEXT,
+                    username TEXT,
+                    method TEXT NOT NULL,
+                    amount_bdt REAL NOT NULL,
+                    account TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at INTEGER NOT NULL,
+                    resolved_at INTEGER
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_user_logs_id
                     ON user_logs (id DESC);
 
@@ -124,6 +143,8 @@ class BotDatabase:
                     received_at TEXT,
                     rate_bdt REAL NOT NULL DEFAULT 0,
                     rate_usd REAL NOT NULL DEFAULT 0,
+                    user_id INTEGER,
+                    user_earned_bdt REAL NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL
                 );
 
@@ -146,6 +167,7 @@ class BotDatabase:
             "users": {
                 "is_banned": "INTEGER NOT NULL DEFAULT 0",
                 "number_limit": "INTEGER NOT NULL DEFAULT 1",
+                "balance_bdt": "REAL NOT NULL DEFAULT 0",
             },
             "numbers": {
                 "status": "TEXT NOT NULL DEFAULT 'available'",
@@ -156,6 +178,8 @@ class BotDatabase:
                 "range_name": "TEXT NOT NULL DEFAULT 'Unknown'",
                 "rate_bdt": "REAL NOT NULL DEFAULT 0",
                 "rate_usd": "REAL NOT NULL DEFAULT 0",
+                "user_id": "INTEGER",
+                "user_earned_bdt": "REAL NOT NULL DEFAULT 0",
             },
             "mk_requests": {
                 "card_message_id": "INTEGER NOT NULL DEFAULT 0",
@@ -505,21 +529,28 @@ class BotDatabase:
         range_name: str = "Unknown",
         rate_bdt: float = 0.0,
         rate_usd: float = 0.0,
+        user_id: int | None = None,
+        user_earned_bdt: float = 0.0,
     ) -> None:
         clean_num = number.strip().lstrip("+")
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO messages (number, range_name, source, message, otp, received_at, rate_bdt, rate_usd, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (number, range_name, source, message, otp, received_at, rate_bdt, rate_usd, user_id, user_earned_bdt, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, rate_bdt, rate_usd, int(time.time())),
+                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, rate_bdt, rate_usd, user_id, user_earned_bdt, int(time.time())),
             )
             conn.execute(
                 "UPDATE numbers SET has_received_sms = 1 WHERE number = ?",
                 (clean_num,),
             )
-            # Persist cumulative earnings in settings so restart/crash/cleanup never alters them
+            if user_id is not None and user_earned_bdt > 0:
+                conn.execute(
+                    "UPDATE users SET balance_bdt = ROUND(balance_bdt + ?, 4) WHERE user_id = ?",
+                    (user_earned_bdt, user_id),
+                )
+            # Persist cumulative MK earnings in settings so restart/crash/cleanup never alters them
             if rate_bdt > 0 or rate_usd > 0:
                 row_b = conn.execute("SELECT value FROM settings WHERE key = 'total_earned_bdt'").fetchone()
                 row_u = conn.execute("SELECT value FROM settings WHERE key = 'total_earned_usd'").fetchone()
@@ -1127,3 +1158,223 @@ class BotDatabase:
                 "SELECT range_code, country, services, health, is_active FROM dynamic_ranges"
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def get_user_balance(self, user_id: int) -> float:
+        with self._connect() as conn:
+            row = conn.execute("SELECT balance_bdt FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        return float(row["balance_bdt"]) if row and row["balance_bdt"] is not None else 0.0
+
+    def adjust_user_balance(self, user_id: int, mode: str, amount: float) -> float | None:
+        """Adjust user balance. mode: 'add', 'set'. Returns new balance or None if user missing."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT balance_bdt FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if not row:
+                return None
+            cur = float(row["balance_bdt"] or 0.0)
+            new_bal = max(0.0, round(amount if mode == "set" else cur + amount, 4))
+            conn.execute("UPDATE users SET balance_bdt = ? WHERE user_id = ?", (new_bal, user_id))
+            return new_bal
+
+    def get_user_today_otp_count(self, user_id: int) -> int:
+        # Today in UTC+6 (BDT)
+        bdt = datetime.timezone(datetime.timedelta(hours=6))
+        now_bdt = datetime.datetime.now(bdt)
+        start_of_day = int(now_bdt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM messages
+                WHERE created_at >= ?
+                  AND (
+                      user_id = ?
+                      OR (user_id IS NULL AND number IN (SELECT DISTINCT number FROM mk_requests WHERE user_id = ?))
+                  )
+                """,
+                (start_of_day, user_id, user_id),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def get_user_total_otp_count(self, user_id: int) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM messages
+                WHERE user_id = ?
+                   OR (user_id IS NULL AND number IN (SELECT DISTINCT number FROM mk_requests WHERE user_id = ?))
+                """,
+                (user_id, user_id),
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def get_daily_user_otp_stats(self, limit: int = 25) -> list[dict[str, Any]]:
+        bdt = datetime.timezone(datetime.timedelta(hours=6))
+        now_bdt = datetime.datetime.now(bdt)
+        today_start = int(now_bdt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        yest_start = today_start - 86400
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    u.user_id,
+                    u.full_name,
+                    u.username,
+                    u.balance_bdt,
+                    (
+                        SELECT COUNT(*) FROM messages m
+                        WHERE m.created_at >= ?
+                          AND (m.user_id = u.user_id OR (m.user_id IS NULL AND m.number IN (SELECT DISTINCT number FROM mk_requests WHERE user_id = u.user_id)))
+                    ) AS today_otps,
+                    (
+                        SELECT COUNT(*) FROM messages m
+                        WHERE m.created_at >= ? AND m.created_at < ?
+                          AND (m.user_id = u.user_id OR (m.user_id IS NULL AND m.number IN (SELECT DISTINCT number FROM mk_requests WHERE user_id = u.user_id)))
+                    ) AS yesterday_otps,
+                    (
+                        SELECT COUNT(*) FROM messages m
+                        WHERE (m.user_id = u.user_id OR (m.user_id IS NULL AND m.number IN (SELECT DISTINCT number FROM mk_requests WHERE user_id = u.user_id)))
+                    ) AS total_otps
+                FROM users u
+                ORDER BY today_otps DESC, total_otps DESC, u.last_seen DESC
+                LIMIT ?
+                """,
+                (today_start, yest_start, today_start, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_daily_summary_report(self, day_start: int, day_end: int) -> dict[str, Any]:
+        with self._connect() as conn:
+            totals = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_otps,
+                    COALESCE(SUM(rate_bdt), 0) AS mk_total_bdt,
+                    COALESCE(SUM(user_earned_bdt), 0) AS user_total_bdt
+                FROM messages
+                WHERE created_at >= ? AND created_at < ?
+                """,
+                (day_start, day_end),
+            ).fetchone()
+            user_rows = conn.execute(
+                """
+                SELECT
+                    u.user_id,
+                    u.full_name,
+                    u.username,
+                    u.balance_bdt,
+                    COUNT(m.id) AS otps,
+                    COALESCE(SUM(m.user_earned_bdt), 0) AS earned_bdt,
+                    COALESCE(SUM(m.rate_bdt), 0) AS mk_bdt
+                FROM messages m
+                JOIN users u ON u.user_id = m.user_id
+                WHERE m.created_at >= ? AND m.created_at < ?
+                GROUP BY u.user_id
+                ORDER BY otps DESC, earned_bdt DESC
+                """,
+                (day_start, day_end),
+            ).fetchall()
+        mk_tot = round(float(totals["mk_total_bdt"] or 0.0), 2) if totals else 0.0
+        usr_tot = round(float(totals["user_total_bdt"] or 0.0), 2) if totals else 0.0
+        return {
+            "total_otps": int(totals["total_otps"] or 0) if totals else 0,
+            "mk_total_bdt": mk_tot,
+            "user_total_bdt": usr_tot,
+            "profit_bdt": round(mk_tot - usr_tot, 2),
+            "users": [dict(r) for r in user_rows],
+        }
+
+    def set_custom_user_rate(self, range_code: str, rate_bdt: float | None) -> None:
+        code = range_code.strip().upper()
+        with self._connect() as conn:
+            if rate_bdt is None:
+                conn.execute("DELETE FROM custom_user_rates WHERE range_code = ?", (code,))
+            else:
+                conn.execute(
+                    "INSERT INTO custom_user_rates (range_code, rate_bdt) VALUES (?, ?) ON CONFLICT(range_code) DO UPDATE SET rate_bdt = excluded.rate_bdt",
+                    (code, round(float(rate_bdt), 4)),
+                )
+
+    def get_custom_user_rates(self) -> dict[str, float]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT range_code, rate_bdt FROM custom_user_rates").fetchall()
+        return {str(r["range_code"]): float(r["rate_bdt"]) for r in rows}
+
+    def get_effective_user_rate(self, range_code: str, default_half_bdt: float) -> float:
+        rc = str(range_code or "").strip().upper()
+        rates = self.get_custom_user_rates()
+        if rc in rates:
+            return rates[rc]
+        return round(default_half_bdt, 2)
+
+    def create_withdraw_request(
+        self,
+        user_id: int,
+        full_name: str,
+        username: str | None,
+        method: str,
+        amount_bdt: float,
+        account: str,
+    ) -> int:
+        now = int(time.time())
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO withdraw_requests (user_id, full_name, username, method, amount_bdt, account, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (user_id, full_name, username, method, round(float(amount_bdt), 2), account, now),
+            )
+            return int(cur.lastrowid)
+
+    def get_withdraw_request(self, req_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM withdraw_requests WHERE id = ?", (req_id,)).fetchone()
+        return dict(row) if row else None
+
+    def resolve_withdraw_request(self, req_id: int, status: str) -> bool:
+        now = int(time.time())
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE withdraw_requests SET status = ?, resolved_at = ? WHERE id = ? AND status = 'pending'",
+                (status, now, req_id),
+            )
+            return cur.rowcount > 0
+
+    def list_withdraw_requests(self, status: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM withdraw_requests WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM withdraw_requests ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_withdraw_totals(self) -> dict[str, Any]:
+        bdt = datetime.timezone(datetime.timedelta(hours=6))
+        now_bdt = datetime.datetime.now(bdt)
+        today_start = int(now_bdt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        month_start = int(now_bdt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                    COALESCE(SUM(CASE WHEN status = 'pending' THEN amount_bdt ELSE 0 END), 0) AS pending_bdt,
+                    COALESCE(SUM(CASE WHEN status = 'approved' AND COALESCE(resolved_at, created_at) >= ? THEN amount_bdt ELSE 0 END), 0) AS today_paid_bdt,
+                    COALESCE(SUM(CASE WHEN status = 'approved' AND COALESCE(resolved_at, created_at) >= ? THEN amount_bdt ELSE 0 END), 0) AS month_paid_bdt,
+                    COALESCE(SUM(CASE WHEN status = 'approved' THEN amount_bdt ELSE 0 END), 0) AS all_paid_bdt
+                FROM withdraw_requests
+                """,
+                (today_start, month_start),
+            ).fetchone()
+        return {
+            "pending_count": int(row["pending_count"] or 0) if row else 0,
+            "pending_bdt": round(float(row["pending_bdt"] or 0.0), 2) if row else 0.0,
+            "today_paid_bdt": round(float(row["today_paid_bdt"] or 0.0), 2) if row else 0.0,
+            "month_paid_bdt": round(float(row["month_paid_bdt"] or 0.0), 2) if row else 0.0,
+            "all_paid_bdt": round(float(row["all_paid_bdt"] or 0.0), 2) if row else 0.0,
+        }

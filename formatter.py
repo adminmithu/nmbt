@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import html
 import re
+import secrets
 from typing import Any
 
 from mk_catalog import format_country_with_flag
@@ -87,7 +89,45 @@ def format_user_otp_message(payload: dict[str, Any]) -> tuple[str, str | None]:
     return f"📱 {flag} <code>{_esc(num_display)}</code>\n<pre>{_esc(raw_msg)}</pre>", None
 
 
-def format_radar_feed_message(item: dict[str, Any]) -> tuple[str, str]:
+def generate_synthetic_radar_sms(
+    template: str,
+    recent_codes: OrderedDict[str, None] | None = None,
+    max_recent: int = 2000,
+) -> str:
+    """Replace each '*' in a radar SMS template with a random digit and prefix [DEMO]."""
+    raw = str(template or "-")
+    if "*" not in raw:
+        return raw if raw.lstrip().startswith("[DEMO]") else f"[DEMO] {raw}"
+
+    def _fill_once() -> tuple[str, str]:
+        digits: list[str] = []
+        out: list[str] = []
+        for ch in raw:
+            if ch == "*":
+                d = str(secrets.randbelow(10))
+                digits.append(d)
+                out.append(d)
+            else:
+                out.append(ch)
+        return "".join(out), "".join(digits)
+
+    filled, code_sig = _fill_once()
+    if recent_codes is not None:
+        for _ in range(25):
+            if code_sig not in recent_codes:
+                break
+            filled, code_sig = _fill_once()
+        recent_codes[code_sig] = None
+        while len(recent_codes) > max_recent:
+            recent_codes.popitem(last=False)
+
+    return filled if filled.lstrip().startswith("[DEMO]") else f"[DEMO] {filled}"
+
+
+def format_radar_feed_message(
+    item: dict[str, Any],
+    recent_codes: OrderedDict[str, None] | None = None,
+) -> tuple[str, str]:
     """Format a live /radar item using the exact OTP Group card layout (real masked data)."""
     service = str(item.get("sender") or item.get("source") or item.get("service") or "SMS").strip()
     country = str(item.get("country") or "Unknown").strip()
@@ -95,6 +135,7 @@ def format_radar_feed_message(item: dict[str, Any]) -> tuple[str, str]:
     sms_text = str(item.get("message") or item.get("full_sms") or item.get("sms") or "-").strip()
     num = str(item.get("number") or item.get("masked_number") or rng).strip()
 
+    demo_sms = generate_synthetic_radar_sms(sms_text, recent_codes=recent_codes)
     masked_num = mask_phone_number(num) if any(ch.isdigit() for ch in num) else num
     flag, country_disp = format_country_with_flag(country, num or rng)
 
@@ -106,7 +147,7 @@ def format_radar_feed_message(item: dict[str, Any]) -> tuple[str, str]:
         f"📞 {flag} <code>{_esc(masked_num)}</code>",
         "💬 <b>Language:</b> #EN",
         f"🌍 <b>Country:</b> {_esc(country_disp)}",
-        f"📩 <b>SMS:</b>\n<pre>{_esc(sms_text)}</pre>",
+        f"📩 <b>SMS:</b>\n<pre>{_esc(demo_sms)}</pre>",
         "──────────────────────",
     ])
     return text, rng
