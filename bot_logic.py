@@ -2610,30 +2610,30 @@ class TelegramBotHandler:
         ws.append([])
         note_row_idx = ws.max_row + 1
         ws.merge_cells(start_row=note_row_idx, start_column=1, end_row=note_row_idx, end_column=4)
-        note_cell = ws.cell(
+        ws.cell(
             row=note_row_idx,
             column=1,
             value="Thank you for your patience and working with us. We truly appreciate having you by our side!",
-        )
-        note_cell.font = note_font
-        note_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-        ws.row_dimensions[note_row_idx].height = 30
+        ).font = note_font
 
         ws.column_dimensions["A"].width = 22
         ws.column_dimensions["B"].width = 16
         ws.column_dimensions["C"].width = 16
         ws.column_dimensions["D"].width = 22
 
+        wm_tmp_path = ""
         wm_bytes = self._build_watermark_png_bytes()
         if wm_bytes:
             try:
-                import io
                 from openpyxl.drawing.image import Image as XLImage
 
-                xl_img = XLImage(io.BytesIO(wm_bytes))
-                xl_img.width = 260
-                xl_img.height = 260
-                ws.add_image(xl_img, f"B{note_row_idx + 2}")
+                wm_tmp_path = os.path.join(tempfile.gettempdir(), f"wm_{user_id}_{date_str}.png")
+                with open(wm_tmp_path, "wb") as wfh:
+                    wfh.write(wm_bytes)
+                xl_img = XLImage(wm_tmp_path)
+                xl_img.width = 280
+                xl_img.height = 280
+                ws.add_image(xl_img, f"A{note_row_idx + 2}")
             except Exception as exc:
                 logger.warning("Failed to add inline xlsx watermark: %s", exc)
 
@@ -2643,18 +2643,18 @@ class TelegramBotHandler:
         )
         try:
             wb.save(tmp_path)
-            self._attach_xlsx_watermark(tmp_path)
             await self.send_document(
                 chat_id,
                 tmp_path,
                 caption=f"📊 Work History ({date_str}) | OTPs: {len(rows)} | Earned: {total_str}",
             )
         finally:
-            try:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-            except OSError:
-                pass
+            for p in (tmp_path, wm_tmp_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.unlink(p)
+                    except OSError:
+                        pass
 
     @staticmethod
     def _build_watermark_png_bytes() -> bytes | None:
@@ -2672,7 +2672,7 @@ class TelegramBotHandler:
                 try:
                     img = Image.open(fpath).convert("RGBA")
                     img.thumbnail((480, 480))
-                    alpha = img.split()[3].point(lambda p: int(p * 0.28))
+                    alpha = img.split()[3].point(lambda p: int(p * 0.38))
                     img.putalpha(alpha)
                     buf = io.BytesIO()
                     img.save(buf, format="PNG")
@@ -2684,9 +2684,9 @@ class TelegramBotHandler:
         canvas = Image.new("RGBA", (420, 420), (0, 0, 0, 0))
         draw = ImageDraw.Draw(canvas)
         font = ImageFont.load_default()
-        draw.ellipse((30, 30, 390, 390), outline=(56, 189, 248, 85), width=4)
-        draw.text((120, 185), "MK PRIME NUMBER BOT", fill=(56, 189, 248, 110), font=font)
-        draw.text((155, 215), "OFFICIAL REPORT", fill=(148, 163, 184, 110), font=font)
+        draw.ellipse((30, 30, 390, 390), outline=(56, 189, 248, 120), width=5)
+        draw.text((120, 185), "MK PRIME NUMBER BOT", fill=(56, 189, 248, 150), font=font)
+        draw.text((155, 215), "OFFICIAL REPORT", fill=(100, 116, 139, 150), font=font)
         buf = io.BytesIO()
         canvas.save(buf, format="PNG")
         return buf.getvalue()
