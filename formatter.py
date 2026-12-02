@@ -124,22 +124,44 @@ def generate_synthetic_radar_sms(
     return filled if filled.lstrip().startswith("[DEMO]") else f"[DEMO] {filled}"
 
 
+_KNOWN_PLATFORMS: tuple[str, ...] = (
+    "Threads", "Facebook", "Instagram", "WhatsApp", "Telegram",
+    "Google", "Gmail", "TikTok", "Discord", "Microsoft",
+    "Twitter", "PayPal", "Apple", "Amazon", "LinkedIn",
+    "Snapchat", "Viber", "Imo", "Uber", "Netflix", "Spotify", "Binance",
+)
+_GENERIC_SENDERS = {"", "sms", "otp", "verify", "auth", "code", "info", "notice", "alert", "service"}
+
+
+def _infer_radar_service(item: dict[str, Any], sms_text: str) -> str:
+    raw_svc = str(
+        item.get("service") or item.get("platform") or item.get("app")
+        or item.get("source") or item.get("sender") or ""
+    ).strip()
+    if raw_svc and raw_svc.lower() not in _GENERIC_SENDERS:
+        return raw_svc
+    low_sms = sms_text.lower()
+    for plat in _KNOWN_PLATFORMS:
+        if re.search(rf"\b{re.escape(plat.lower())}\b", low_sms):
+            return plat
+    return raw_svc or "SMS"
+
+
 def format_radar_feed_message(
     item: dict[str, Any],
     recent_codes: OrderedDict[str, None] | None = None,
 ) -> tuple[str, str]:
     """Format a live /radar item using the exact OTP Group card layout (real masked data)."""
-    service = str(item.get("sender") or item.get("source") or item.get("service") or "SMS").strip()
     country = str(item.get("country") or "Unknown").strip()
     rng = str(item.get("range") or item.get("range_code") or item.get("range_name") or "-").strip()
     sms_text = str(item.get("message") or item.get("full_sms") or item.get("sms") or "-").strip()
+    service = _infer_radar_service(item, sms_text)
     num = str(item.get("number") or item.get("masked_number") or rng).strip()
 
     demo_sms = generate_synthetic_radar_sms(sms_text, recent_codes=recent_codes)
     demo_otp = extract_otp(demo_sms.replace("[DEMO]", "", 1).strip())
     masked_num = mask_phone_number(num) if any(ch.isdigit() for ch in num) else num
     flag, country_disp = format_country_with_flag(country, num or rng)
-    otp_display = f"<code>{_esc(demo_otp)}</code>" if demo_otp else f"<pre>{_esc(demo_sms)}</pre>"
 
     text = "\n".join([
         "╔══════════════════════╗",
@@ -149,8 +171,7 @@ def format_radar_feed_message(
         f"📞 {flag} <code>{_esc(masked_num)}</code>",
         "💬 <b>Language:</b> #EN",
         f"🌍 <b>Country:</b> {_esc(country_disp)}",
-        f"🔐 <b>OTP (DEMO):</b> {otp_display}",
-        "",
+        f"📩 <b>SMS:</b>\n<pre>{_esc(demo_sms)}</pre>",
         "──────────────────────",
     ])
     return text, (demo_otp or "")
