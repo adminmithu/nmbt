@@ -351,6 +351,9 @@ class TelegramBotHandler:
         self._withdraw_amount: dict[int, float] = {}
         self._flood_tracker: dict[int, list[float]] = {}
         self._traffic_tasks: dict[int, asyncio.Task[None]] = {}
+        self._hot_ranges_cache: dict[str, tuple[float, set[str]]] = {}
+        self._group_member_cache: dict[int, float] = {}
+        self._mk_reserve_sem = asyncio.Semaphore(25)
         # Maps (admin_chat_id, forwarded_msg_id) -> target_user_id for direct replies
         self._relay_map: dict[tuple[int, int], int] = {}
 
@@ -445,8 +448,12 @@ class TelegramBotHandler:
             return False
 
     async def _is_group_member(self, user_id: int) -> bool:
-        """Check if user_id is a member of the configured OTP group/channel."""
+        """Check if user_id is a member of the configured OTP group/channel (cached 5m)."""
         if not self.force_join_enabled or not self.force_join_chat_id:
+            return True
+        now = time.monotonic()
+        cached_ts = self._group_member_cache.get(user_id)
+        if cached_ts is not None and (now - cached_ts) < 300.0:
             return True
         res = await self.tg_call(
             "getChatMember",
@@ -456,11 +463,12 @@ class TelegramBotHandler:
             return False
         member = res.get("result") or {}
         status = member.get("status")
-        if status in ("member", "administrator", "creator"):
-            return True
-        if status == "restricted":
-            return bool(member.get("is_member"))
-        return False
+        is_member = status in ("member", "administrator", "creator") or (
+            status == "restricted" and bool(member.get("is_member"))
+        )
+        if is_member:
+            self._group_member_cache[user_id] = now
+        return is_member
 
     async def _send_force_join_prompt(self, chat_id: int | str) -> None:
         buttons: list[list[dict[str, Any]]] = []
@@ -477,12 +485,18 @@ class TelegramBotHandler:
             reply_markup={"inline_keyboard": buttons},
         )
     async def _get_hot_ranges(self, service_name: str) -> set[str]:
+        now = time.monotonic()
+        cached = self._hot_ranges_cache.get(service_name)
+        if cached is not None and (now - cached[0]) < 45.0:
+            return set(cached[1])
+
         hot: set[str] = set()
         # Include any ranges currently marked 'excellent' in live dynamic_ranges
         for row in self.db.get_dynamic_ranges():
             if row.get("is_active") and "excellent" in str(row.get("health") or "").lower():
                 hot.add(str(row["range_code"]))
         if not self.mk.is_configured:
+            self._hot_ranges_cache[service_name] = (now, set(hot))
             return hot
         q_val = service_name if service_name != "All Platforms" else None
         try:
@@ -496,6 +510,7 @@ class TelegramBotHandler:
                     hot.add(cty)
         except MKNetworkError:
             pass
+        self._hot_ranges_cache[service_name] = (now, set(hot))
         return hot
 
     def _check_cooldown(self, user_id: int, seconds: float = 4.0) -> float:
@@ -547,7 +562,7 @@ class TelegramBotHandler:
 
         logger.info("Starting Telegram bot polling loop...")
         offset = 0
-        sem = asyncio.Semaphore(30)
+        sem = asyncio.Semaphore(100)
 
         async def _dispatch(upd: dict[str, Any]) -> None:
             async with sem:
@@ -1699,6 +1714,11 @@ class TelegramBotHandler:
             await self.answer_callback(cb_id)
             return
 
+        if data == "work_history":
+            await self.answer_callback(cb_id, "📊 Generating Work History...")
+            await self._send_work_history_xlsx(chat_id, user_id, full_name)
+            return
+
         if data.startswith("wm_toggle:") and self._is_admin(user_id):
             method = data.split(":", 1)[1]
             if method in _WITHDRAW_METHODS:
@@ -2078,21 +2098,39 @@ class TelegramBotHandler:
                     )
                     return
 
-            target_range = await self._pick_mk_range(range_name, svc)
-            if not target_range:
-                await self.send_message(
+            loading_msg_id: int | None = None
+            if not edit_message_id:
+                loading_res = await self.send_message(
                     chat_id,
-                    "⚠️ No active range found right now. Please try again later.",
+                    "⏳ <b>Getting your number...</b>",
                     reply_markup=user_menu_keyboard(is_admin=is_admin),
                 )
+                loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
+
+            target_range = await self._pick_mk_range(range_name, svc)
+            if not target_range:
+                if loading_msg_id:
+                    await self.edit_message_text(chat_id, loading_msg_id, "⚠️ No active range found right now. Please try again later.")
+                else:
+                    await self.send_message(
+                        chat_id,
+                        "⚠️ No active range found right now. Please try again later.",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
                 return
 
-            # Reserve `user_limit` (1 to 15) numbers in parallel!
+            # Reserve `user_limit` (1 to 15) numbers in parallel with global semaphore + 429 retry
             async def _reserve_one() -> dict[str, Any] | MKNetworkError:
-                try:
-                    return await self.mk.get_number(target_range)
-                except MKNetworkError as exc:
-                    return exc
+                async with self._mk_reserve_sem:
+                    for attempt in range(2):
+                        try:
+                            return await self.mk.get_number(target_range)
+                        except MKNetworkError as exc:
+                            if exc.status_code == 429 and attempt == 0:
+                                await asyncio.sleep(0.6)
+                                continue
+                            return exc
+                return MKNetworkError(500, "Failed to reserve")
 
             batch_results = await asyncio.gather(*(_reserve_one() for _ in range(user_limit)))
             success_items = [r for r in batch_results if isinstance(r, dict)]
@@ -2103,11 +2141,14 @@ class TelegramBotHandler:
                     if (is_admin and first_err)
                     else "⚠️ No numbers available for this country right now. Please try another country."
                 )
-                await self.send_message(
-                    chat_id,
-                    err_msg,
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
-                )
+                if loading_msg_id:
+                    await self.edit_message_text(chat_id, loading_msg_id, err_msg)
+                else:
+                    await self.send_message(
+                        chat_id,
+                        err_msg,
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
                 return
 
             allocated: list[tuple[int, str, str, str]] = []
@@ -2120,11 +2161,14 @@ class TelegramBotHandler:
                     allocated.append((req_id, full_num, cty, exp))
 
             if not allocated:
-                await self.send_message(
-                    chat_id,
-                    "⚠️ Could not reserve numbers right now. Please try again.",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
-                )
+                if loading_msg_id:
+                    await self.edit_message_text(chat_id, loading_msg_id, "⚠️ Could not reserve numbers right now. Please try again.")
+                else:
+                    await self.send_message(
+                        chat_id,
+                        "⚠️ Could not reserve numbers right now. Please try again.",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
                 return
 
             country = allocated[0][2]
@@ -2149,11 +2193,14 @@ class TelegramBotHandler:
                 await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
                 card_msg_id = edit_message_id
             else:
-                await self.send_message(
-                    chat_id,
-                    "✅ <b>Number Ready</b>",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
-                )
+                if loading_msg_id:
+                    await self.edit_message_text(chat_id, loading_msg_id, "✅ <b>Number Ready</b>")
+                else:
+                    await self.send_message(
+                        chat_id,
+                        "✅ <b>Number Ready</b>",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
                 sent_res = await self.send_message(chat_id, card_text, reply_markup=card_markup)
                 card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
 
@@ -2367,11 +2414,8 @@ class TelegramBotHandler:
         username: str | None,
     ) -> str:
         uname_str = f"@{html.escape(username)}" if username else "-"
-        active_reqs = self.db.get_user_active_mk_requests(user_id)
-        limit = self.db.get_user_number_limit(user_id)
         balance = self.db.get_user_balance(user_id)
         today_otp = self.db.get_user_today_otp_count(user_id)
-        now = int(time.time())
 
         bal_str = f"{balance:g}" if round(balance, 2) == round(balance, 1) else f"{balance:.2f}"
         lines = [
@@ -2384,20 +2428,7 @@ class TelegramBotHandler:
             f"🆔 <b>User ID:</b> <code>{user_id}</code>",
             f"💰 <b>Balance:</b> <code>{bal_str}</code>",
             f"📱 <b>Today OTP:</b> <code>{today_otp}</code>",
-            f"📊 <b>Active Limit:</b> <code>{len(active_reqs)}/{limit}</code>",
         ]
-
-        if active_reqs:
-            lines.append("\n⏳ <b>Active Numbers (15m Countdown):</b>")
-            for idx, r in enumerate(active_reqs, start=1):
-                rem_sec = max(0, 900 - (now - int(r["created_at"])))
-                mm, ss = divmod(rem_sec, 60)
-                r_flag, _ = format_country_with_flag(r.get("country", ""), r["number"])
-                lines.append(
-                    f"{idx}. {r_flag} <code>+{html.escape(r['number'])}</code> "
-                    f"({html.escape(r['service_name'])}) — ⏱ <code>{mm:02d}:{ss:02d}</code>"
-                )
-
         return "\n".join(lines)
 
     async def _profile_countdown_updater(
@@ -2439,18 +2470,108 @@ class TelegramBotHandler:
         self._stop_traffic_task(user_id)
         self._user_state[user_id] = "viewing_profile"
         text = self._render_profile_text(user_id, full_name, username)
-        res = await self.send_message(
+        await self.send_message(
             chat_id,
             text,
-            reply_markup=user_menu_keyboard(is_admin=is_admin),
+            reply_markup={
+                "inline_keyboard": [
+                    [{"text": "📊 Work History", "callback_data": "work_history", "style": "primary"}]
+                ]
+            },
         )
-        msg_id = (res or {}).get("result", {}).get("message_id")
-        if msg_id and self.db.get_user_active_mk_requests(user_id):
-            self._traffic_tasks[user_id] = asyncio.create_task(
-                self._profile_countdown_updater(
-                    chat_id, user_id, int(msg_id), full_name, username, text
-                )
+
+    async def _send_work_history_xlsx(self, chat_id: int, user_id: int, full_name: str) -> None:
+        try:
+            from openpyxl import Workbook
+            from openpyxl.styles import Alignment, Font, PatternFill
+        except ImportError:
+            await self.send_message(chat_id, "⚠️ Excel export module (openpyxl) is not installed yet.")
+            return
+
+        bdt = datetime.timezone(datetime.timedelta(hours=6))
+        now_bdt = datetime.datetime.now(bdt)
+        date_str = now_bdt.strftime("%Y-%m-%d")
+        rows = self.db.get_user_today_work_history(user_id)
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = f"Work {date_str}"
+
+        title_font = Font(bold=True, size=13, color="1F4E79")
+        header_font = Font(bold=True, color="FFFFFF")
+        header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+        bold_font = Font(bold=True)
+        note_font = Font(italic=True, color="444444")
+
+        ws.merge_cells("A1:D1")
+        ws["A1"] = f"Daily Work History — Date: {date_str} (BDT)"
+        ws["A1"].font = title_font
+        ws["A1"].alignment = Alignment(horizontal="left", vertical="center")
+
+        ws.merge_cells("A2:D2")
+        ws["A2"] = f"Worker: {full_name} (ID: {user_id})"
+        ws["A2"].font = bold_font
+
+        headers = ["Number", "OTP", "OTP Price", "Country"]
+        ws.append([])
+        ws.append(headers)
+        for col_idx in range(1, 5):
+            cell = ws.cell(row=4, column=col_idx)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        total_earned = 0.0
+        for r in rows:
+            num = f"+{str(r.get('number') or '').lstrip('+')}"
+            otp_val = str(r.get("otp") or "-")
+            price = float(r.get("user_earned_bdt") or 0.0)
+            total_earned += price
+            price_str = f"{price:g} tk" if round(price, 2) == round(price, 1) else f"{price:.2f} tk"
+            country = str(r.get("range_name") or "Unknown")
+            ws.append([num, otp_val, price_str, country])
+
+        if not rows:
+            ws.append(["No OTPs today yet", "-", "0 tk", "-"])
+
+        ws.append([])
+        total_str = f"{total_earned:g} tk" if round(total_earned, 2) == round(total_earned, 1) else f"{total_earned:.2f} tk"
+        total_row_idx = ws.max_row + 1
+        ws.append(["TOTAL", f"{len(rows)} OTPs", total_str, ""])
+        for col_idx in range(1, 4):
+            ws.cell(row=total_row_idx, column=col_idx).font = bold_font
+
+        ws.append([])
+        note_row_idx = ws.max_row + 1
+        ws.merge_cells(start_row=note_row_idx, start_column=1, end_row=note_row_idx, end_column=4)
+        ws.cell(
+            row=note_row_idx,
+            column=1,
+            value="Thank you for your patience and working with us. We truly appreciate having you by our side!",
+        ).font = note_font
+
+        ws.column_dimensions["A"].width = 22
+        ws.column_dimensions["B"].width = 16
+        ws.column_dimensions["C"].width = 16
+        ws.column_dimensions["D"].width = 22
+
+        tmp_path = os.path.join(
+            tempfile.gettempdir(),
+            f"work_history_{user_id}_{date_str}.xlsx",
+        )
+        try:
+            wb.save(tmp_path)
+            await self.send_document(
+                chat_id,
+                tmp_path,
+                caption=f"📊 Work History ({date_str}) | OTPs: {len(rows)} | Earned: {total_str}",
             )
+        finally:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
 
     async def _send_latest_sms(self, chat_id: int, user_id: int, is_admin: bool) -> None:
         current = self.db.get_user_number(user_id)

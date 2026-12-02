@@ -445,7 +445,7 @@ async def lifespan(app: FastAPI):
 
     stop_event = asyncio.Event()
     crash_error = ""
-    limits = httpx.Limits(max_connections=120, max_keepalive_connections=40)
+    limits = httpx.Limits(max_connections=300, max_keepalive_connections=100)
     async with httpx.AsyncClient(timeout=35.0, limits=limits) as client:
         bot = TelegramBotHandler(db=db, client=client)
         app.state.http_client = client

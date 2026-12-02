@@ -1194,6 +1194,26 @@ class BotDatabase:
             ).fetchone()
         return int(row[0]) if row else 0
 
+    def get_user_today_work_history(self, user_id: int) -> list[dict[str, Any]]:
+        bdt = datetime.timezone(datetime.timedelta(hours=6))
+        now_bdt = datetime.datetime.now(bdt)
+        start_of_day = int(now_bdt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT number, otp, user_earned_bdt, range_name, created_at
+                FROM messages
+                WHERE created_at >= ?
+                  AND (
+                      user_id = ?
+                      OR (user_id IS NULL AND number IN (SELECT DISTINCT number FROM mk_requests WHERE user_id = ?))
+                  )
+                ORDER BY id ASC
+                """,
+                (start_of_day, user_id, user_id),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_user_total_otp_count(self, user_id: int) -> int:
         with self._connect() as conn:
             row = conn.execute(
