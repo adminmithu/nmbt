@@ -2483,7 +2483,7 @@ class TelegramBotHandler:
     async def _send_work_history_xlsx(self, chat_id: int, user_id: int, full_name: str) -> None:
         try:
             from openpyxl import Workbook
-            from openpyxl.styles import Alignment, Font, PatternFill
+            from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
         except ImportError:
             await self.send_message(chat_id, "⚠️ Excel export module (openpyxl) is not installed yet.")
             return
@@ -2501,7 +2501,15 @@ class TelegramBotHandler:
         header_font = Font(bold=True, color="FFFFFF")
         header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
         bold_font = Font(bold=True)
-        note_font = Font(italic=True, color="444444")
+        note_font = Font(bold=True, italic=True, color="0369A1")
+        col_fonts = (
+            Font(bold=True, color="1D4ED8"),  # Number (Royal Blue)
+            Font(bold=True, color="15803D"),  # OTP (Emerald Green)
+            Font(bold=True, color="B45309"),  # OTP Price (Amber/Orange)
+            Font(bold=True, color="6D28D9"),  # Country (Deep Purple)
+        )
+        total_font = Font(bold=True, color="991B1B")
+        total_fill = PatternFill(start_color="FEF2F2", end_color="FEF2F2", fill_type="solid")
 
         ws.merge_cells("A1:D1")
         ws["A1"] = f"Daily Work History — Date: {date_str} (BDT)"
@@ -2510,7 +2518,7 @@ class TelegramBotHandler:
 
         ws.merge_cells("A2:D2")
         ws["A2"] = f"Worker: {full_name} (ID: {user_id})"
-        ws["A2"].font = bold_font
+        ws["A2"].font = Font(bold=True, color="0F5132")
 
         headers = ["Number", "OTP", "OTP Price", "Country"]
         ws.append([])
@@ -2529,17 +2537,75 @@ class TelegramBotHandler:
             total_earned += price
             price_str = f"{price:g} tk" if round(price, 2) == round(price, 1) else f"{price:.2f} tk"
             country = str(r.get("range_name") or "Unknown")
+            r_idx = ws.max_row + 1
             ws.append([num, otp_val, price_str, country])
+            for c_i in range(1, 5):
+                cell = ws.cell(row=r_idx, column=c_i)
+                cell.font = col_fonts[c_i - 1]
+                cell.alignment = Alignment(
+                    horizontal="left" if c_i == 1 else "center",
+                    vertical="center",
+                )
 
         if not rows:
+            r_idx = ws.max_row + 1
             ws.append(["No OTPs today yet", "-", "0 tk", "-"])
+            for c_i in range(1, 5):
+                ws.cell(row=r_idx, column=c_i).font = col_fonts[c_i - 1]
 
         ws.append([])
         total_str = f"{total_earned:g} tk" if round(total_earned, 2) == round(total_earned, 1) else f"{total_earned:.2f} tk"
         total_row_idx = ws.max_row + 1
         ws.append(["TOTAL", f"{len(rows)} OTPs", total_str, ""])
-        for col_idx in range(1, 4):
-            ws.cell(row=total_row_idx, column=col_idx).font = bold_font
+        for col_idx in range(1, 5):
+            tc = ws.cell(row=total_row_idx, column=col_idx)
+            tc.font = total_font
+            tc.fill = total_fill
+            tc.alignment = Alignment(horizontal="left" if col_idx == 1 else "center", vertical="center")
+
+        # Top 3 Rankers (Style 1: Medal Highlight Table)
+        top_rankers = self.db.get_today_top_rankers(limit=3)
+        ws.append([])
+        rank_hdr_row = ws.max_row + 1
+        ws.merge_cells(start_row=rank_hdr_row, start_column=1, end_row=rank_hdr_row, end_column=4)
+        hdr_cell = ws.cell(row=rank_hdr_row, column=1, value="🏆 TODAY'S TOP 3 RANKERS")
+        hdr_cell.font = header_font
+        hdr_cell.fill = header_fill
+        hdr_cell.alignment = Alignment(horizontal="center", vertical="center")
+
+        medal_labels = ["🥇 1st", "🥈 2nd", "🥉 3rd"]
+        medal_fills = [
+            PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid"),
+            PatternFill(start_color="EDEDED", end_color="EDEDED", fill_type="solid"),
+            PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid"),
+        ]
+        thin_side = Side(style="thin", color="D9D9D9")
+        rank_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+        if top_rankers:
+            for idx, tr in enumerate(top_rankers):
+                uname = f"@{tr['username']}" if tr.get("username") else (tr.get("full_name") or "User")
+                otps_cnt = int(tr.get("today_otps") or 0)
+                r_idx = ws.max_row + 1
+                ws.merge_cells(start_row=r_idx, start_column=2, end_row=r_idx, end_column=3)
+                ws.cell(row=r_idx, column=1, value=medal_labels[idx])
+                ws.cell(row=r_idx, column=2, value=uname)
+                ws.cell(row=r_idx, column=4, value=f"{otps_cnt} OTPs")
+                fill = medal_fills[idx]
+                for col_i in range(1, 5):
+                    c = ws.cell(row=r_idx, column=col_i)
+                    c.fill = fill
+                    c.border = rank_border
+                    c.font = bold_font if col_i in (1, 4) else Font(bold=False)
+                    c.alignment = Alignment(
+                        horizontal="center" if col_i in (1, 4) else "left",
+                        vertical="center",
+                    )
+        else:
+            r_idx = ws.max_row + 1
+            ws.merge_cells(start_row=r_idx, start_column=1, end_row=r_idx, end_column=4)
+            c = ws.cell(row=r_idx, column=1, value="No OTPs recorded today yet.")
+            c.alignment = Alignment(horizontal="center", vertical="center")
 
         ws.append([])
         note_row_idx = ws.max_row + 1
@@ -2561,6 +2627,7 @@ class TelegramBotHandler:
         )
         try:
             wb.save(tmp_path)
+            self._attach_xlsx_watermark(tmp_path)
             await self.send_document(
                 chat_id,
                 tmp_path,
@@ -2572,6 +2639,110 @@ class TelegramBotHandler:
                     os.unlink(tmp_path)
             except OSError:
                 pass
+
+    @staticmethod
+    def _build_watermark_png_bytes() -> bytes | None:
+        """Return a soft faded PNG watermark from watermark.png/.jpg or a clean text fallback."""
+        try:
+            import io
+            from PIL import Image, ImageDraw, ImageFont
+        except ImportError:
+            return None
+
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        for fname in ("watermark.png", "watermark.jpg", "watermark.jpeg", "logo.png", "logo.jpg"):
+            fpath = os.path.join(base_dir, fname)
+            if os.path.exists(fpath):
+                try:
+                    img = Image.open(fpath).convert("RGBA")
+                    img.thumbnail((520, 520))
+                    # Create a soft white-blended faint watermark (jolchap) so cell text stays clear
+                    canvas = Image.new("RGBA", (680, 680), (255, 255, 255, 255))
+                    faded = Image.new("RGBA", img.size, (255, 255, 255, 0))
+                    alpha = img.split()[3].point(lambda p: int(p * 0.13))
+                    faded_logo = img.copy()
+                    faded_logo.putalpha(alpha)
+                    pos = ((680 - img.width) // 2, (680 - img.height) // 2)
+                    canvas.alpha_composite(faded_logo, dest=pos)
+                    buf = io.BytesIO()
+                    canvas.convert("RGB").save(buf, format="PNG")
+                    return buf.getvalue()
+                except Exception:
+                    pass
+
+        # Fallback: clean diagonal text watermark
+        canvas = Image.new("RGB", (600, 420), (255, 255, 255))
+        draw = ImageDraw.Draw(canvas)
+        font = ImageFont.load_default()
+        draw.text((170, 185), "MK PRIME NUMBER BOT", fill=(225, 232, 240), font=font)
+        draw.text((215, 210), "OFFICIAL REPORT", fill=(230, 236, 243), font=font)
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG")
+        return buf.getvalue()
+
+    def _attach_xlsx_watermark(self, xlsx_path: str) -> None:
+        """Embed a true Excel sheet background watermark behind cells in sheet1.xml."""
+        import zipfile
+        import xml.etree.ElementTree as ET
+
+        png_bytes = self._build_watermark_png_bytes()
+        if not png_bytes:
+            return
+
+        tmp_zip = xlsx_path + ".wm.tmp"
+        try:
+            with zipfile.ZipFile(xlsx_path, "r") as zin, zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zout:
+                names = set(zin.namelist())
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "[Content_Types].xml":
+                        txt = data.decode("utf-8")
+                        if 'Extension="png"' not in txt:
+                            txt = txt.replace(
+                                "</Types>",
+                                '<Default Extension="png" ContentType="image/png"/></Types>',
+                            )
+                        data = txt.encode("utf-8")
+                    elif item.filename == "xl/worksheets/sheet1.xml":
+                        txt = data.decode("utf-8")
+                        if 'xmlns:r=' not in txt:
+                            txt = txt.replace(
+                                "<worksheet ",
+                                '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ',
+                                1,
+                            )
+                        if "<picture " not in txt:
+                            txt = txt.replace("</worksheet>", '<picture r:id="rIdBg1"/></worksheet>')
+                        data = txt.encode("utf-8")
+                    elif item.filename == "xl/worksheets/_rels/sheet1.xml.rels":
+                        txt = data.decode("utf-8")
+                        if "rIdBg1" not in txt:
+                            txt = txt.replace(
+                                "</Relationships>",
+                                '<Relationship Id="rIdBg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/bg_watermark.png"/></Relationships>',
+                            )
+                        data = txt.encode("utf-8")
+                    zout.writestr(item, data)
+
+                if "xl/worksheets/_rels/sheet1.xml.rels" not in names:
+                    rels_xml = (
+                        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                        '<Relationship Id="rIdBg1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/bg_watermark.png"/>'
+                        "</Relationships>"
+                    )
+                    zout.writestr("xl/worksheets/_rels/sheet1.xml.rels", rels_xml.encode("utf-8"))
+
+                zout.writestr("xl/media/bg_watermark.png", png_bytes)
+
+            os.replace(tmp_zip, xlsx_path)
+        except Exception as exc:
+            logger.warning("Failed to attach xlsx watermark: %s", exc)
+            if os.path.exists(tmp_zip):
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
 
     async def _send_latest_sms(self, chat_id: int, user_id: int, is_admin: bool) -> None:
         current = self.db.get_user_number(user_id)

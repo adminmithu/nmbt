@@ -1214,6 +1214,26 @@ class BotDatabase:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_today_top_rankers(self, limit: int = 3) -> list[dict[str, Any]]:
+        bdt = datetime.timezone(datetime.timedelta(hours=6))
+        now_bdt = datetime.datetime.now(bdt)
+        start_of_day = int(now_bdt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT u.full_name, u.username, COUNT(m.id) AS today_otps
+                FROM messages m
+                JOIN users u ON u.user_id = m.user_id
+                WHERE m.created_at >= ?
+                GROUP BY u.user_id
+                HAVING today_otps > 0
+                ORDER BY today_otps DESC, MAX(m.created_at) ASC
+                LIMIT ?
+                """,
+                (start_of_day, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def get_user_total_otp_count(self, user_id: int) -> int:
         with self._connect() as conn:
             row = conn.execute(
