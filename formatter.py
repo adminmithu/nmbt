@@ -94,10 +94,10 @@ def generate_synthetic_radar_sms(
     recent_codes: OrderedDict[str, None] | None = None,
     max_recent: int = 2000,
 ) -> str:
-    """Replace each '*' in a radar SMS template with a random digit and prefix [DEMO]."""
+    """Replace each '*' in a radar SMS template with a random digit."""
     raw = str(template or "-")
     if "*" not in raw:
-        return raw if raw.lstrip().startswith("[DEMO]") else f"[DEMO] {raw}"
+        return raw
 
     def _fill_once() -> tuple[str, str]:
         digits: list[str] = []
@@ -121,7 +121,7 @@ def generate_synthetic_radar_sms(
         while len(recent_codes) > max_recent:
             recent_codes.popitem(last=False)
 
-    return filled if filled.lstrip().startswith("[DEMO]") else f"[DEMO] {filled}"
+    return filled
 
 
 _KNOWN_PLATFORMS: tuple[str, ...] = (
