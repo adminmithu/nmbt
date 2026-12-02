@@ -2610,11 +2610,14 @@ class TelegramBotHandler:
         ws.append([])
         note_row_idx = ws.max_row + 1
         ws.merge_cells(start_row=note_row_idx, start_column=1, end_row=note_row_idx, end_column=4)
-        ws.cell(
+        note_cell = ws.cell(
             row=note_row_idx,
             column=1,
             value="Thank you for your patience and working with us. We truly appreciate having you by our side!",
-        ).font = note_font
+        )
+        note_cell.font = note_font
+        note_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws.row_dimensions[note_row_idx].height = 32
 
         ws.column_dimensions["A"].width = 22
         ws.column_dimensions["B"].width = 16
@@ -2631,8 +2634,8 @@ class TelegramBotHandler:
                 with open(wm_tmp_path, "wb") as wfh:
                     wfh.write(wm_bytes)
                 xl_img = XLImage(wm_tmp_path)
-                xl_img.width = 480
-                xl_img.height = 480
+                xl_img.width = 540
+                xl_img.height = 510
                 ws.add_image(xl_img, "A4")
             except Exception as exc:
                 logger.warning("Failed to add inline xlsx watermark: %s", exc)
