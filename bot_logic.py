@@ -2634,9 +2634,9 @@ class TelegramBotHandler:
                 with open(wm_tmp_path, "wb") as wfh:
                     wfh.write(wm_bytes)
                 xl_img = XLImage(wm_tmp_path)
-                xl_img.width = 540
-                xl_img.height = 510
-                ws.add_image(xl_img, "A4")
+                xl_img.width = 1020
+                xl_img.height = 860
+                ws.add_image(xl_img, "A1")
             except Exception as exc:
                 logger.warning("Failed to add inline xlsx watermark: %s", exc)
 
@@ -2674,7 +2674,7 @@ class TelegramBotHandler:
             if os.path.exists(fpath):
                 try:
                     img = Image.open(fpath).convert("RGBA")
-                    img.thumbnail((520, 520))
+                    img.thumbnail((1020, 1020))
                     img = ImageEnhance.Brightness(img).enhance(1.3)
                     alpha = img.split()[3].point(lambda p: int(p * 0.16))
                     img.putalpha(alpha)
