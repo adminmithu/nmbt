@@ -136,8 +136,10 @@ def format_radar_feed_message(
     num = str(item.get("number") or item.get("masked_number") or rng).strip()
 
     demo_sms = generate_synthetic_radar_sms(sms_text, recent_codes=recent_codes)
+    demo_otp = extract_otp(demo_sms.replace("[DEMO]", "", 1).strip())
     masked_num = mask_phone_number(num) if any(ch.isdigit() for ch in num) else num
     flag, country_disp = format_country_with_flag(country, num or rng)
+    otp_display = f"<code>{_esc(demo_otp)}</code>" if demo_otp else f"<pre>{_esc(demo_sms)}</pre>"
 
     text = "\n".join([
         "╔══════════════════════╗",
@@ -147,7 +149,8 @@ def format_radar_feed_message(
         f"📞 {flag} <code>{_esc(masked_num)}</code>",
         "💬 <b>Language:</b> #EN",
         f"🌍 <b>Country:</b> {_esc(country_disp)}",
-        f"📩 <b>SMS:</b>\n<pre>{_esc(demo_sms)}</pre>",
+        f"🔐 <b>OTP (DEMO):</b> {otp_display}",
+        "",
         "──────────────────────",
     ])
-    return text, rng
+    return text, (demo_otp or "")

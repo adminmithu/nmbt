@@ -395,8 +395,8 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                         sent_this_tick.add(combo)
                         last_sent_combo[combo] = now_mono
 
-                        text, rng_code = format_radar_feed_message(it, recent_codes=recent_demo_codes)
-                        markup = radar_group_inline_keyboard(rng_code, bot.bot_username)
+                        text, demo_otp = format_radar_feed_message(it, recent_codes=recent_demo_codes)
+                        markup = otp_group_inline_keyboard(demo_otp or None, bot.bot_username)
                         await bot.send_message(
                             TELEGRAM_LOG_CHAT_ID,
                             text,
