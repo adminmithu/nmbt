@@ -2610,16 +2610,32 @@ class TelegramBotHandler:
         ws.append([])
         note_row_idx = ws.max_row + 1
         ws.merge_cells(start_row=note_row_idx, start_column=1, end_row=note_row_idx, end_column=4)
-        ws.cell(
+        note_cell = ws.cell(
             row=note_row_idx,
             column=1,
             value="Thank you for your patience and working with us. We truly appreciate having you by our side!",
-        ).font = note_font
+        )
+        note_cell.font = note_font
+        note_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+        ws.row_dimensions[note_row_idx].height = 30
 
         ws.column_dimensions["A"].width = 22
         ws.column_dimensions["B"].width = 16
         ws.column_dimensions["C"].width = 16
         ws.column_dimensions["D"].width = 22
+
+        wm_bytes = self._build_watermark_png_bytes()
+        if wm_bytes:
+            try:
+                import io
+                from openpyxl.drawing.image import Image as XLImage
+
+                xl_img = XLImage(io.BytesIO(wm_bytes))
+                xl_img.width = 260
+                xl_img.height = 260
+                ws.add_image(xl_img, f"B{note_row_idx + 2}")
+            except Exception as exc:
+                logger.warning("Failed to add inline xlsx watermark: %s", exc)
 
         tmp_path = os.path.join(
             tempfile.gettempdir(),
@@ -2642,7 +2658,7 @@ class TelegramBotHandler:
 
     @staticmethod
     def _build_watermark_png_bytes() -> bytes | None:
-        """Return a soft faded PNG watermark from watermark.png/.jpg or a clean text fallback."""
+        """Return a soft transparent RGBA PNG watermark from watermark.png/.jpg or a clean text fallback."""
         try:
             import io
             from PIL import Image, ImageDraw, ImageFont
@@ -2655,27 +2671,22 @@ class TelegramBotHandler:
             if os.path.exists(fpath):
                 try:
                     img = Image.open(fpath).convert("RGBA")
-                    img.thumbnail((520, 520))
-                    # Create a soft white-blended faint watermark (jolchap) so cell text stays clear
-                    canvas = Image.new("RGBA", (680, 680), (255, 255, 255, 255))
-                    faded = Image.new("RGBA", img.size, (255, 255, 255, 0))
-                    alpha = img.split()[3].point(lambda p: int(p * 0.13))
-                    faded_logo = img.copy()
-                    faded_logo.putalpha(alpha)
-                    pos = ((680 - img.width) // 2, (680 - img.height) // 2)
-                    canvas.alpha_composite(faded_logo, dest=pos)
+                    img.thumbnail((480, 480))
+                    alpha = img.split()[3].point(lambda p: int(p * 0.28))
+                    img.putalpha(alpha)
                     buf = io.BytesIO()
-                    canvas.convert("RGB").save(buf, format="PNG")
+                    img.save(buf, format="PNG")
                     return buf.getvalue()
                 except Exception:
                     pass
 
-        # Fallback: clean diagonal text watermark
-        canvas = Image.new("RGB", (600, 420), (255, 255, 255))
+        # Fallback: clean transparent text watermark (works on both Dark & Light mode)
+        canvas = Image.new("RGBA", (420, 420), (0, 0, 0, 0))
         draw = ImageDraw.Draw(canvas)
         font = ImageFont.load_default()
-        draw.text((170, 185), "MK PRIME NUMBER BOT", fill=(225, 232, 240), font=font)
-        draw.text((215, 210), "OFFICIAL REPORT", fill=(230, 236, 243), font=font)
+        draw.ellipse((30, 30, 390, 390), outline=(56, 189, 248, 85), width=4)
+        draw.text((120, 185), "MK PRIME NUMBER BOT", fill=(56, 189, 248, 110), font=font)
+        draw.text((155, 215), "OFFICIAL REPORT", fill=(148, 163, 184, 110), font=font)
         buf = io.BytesIO()
         canvas.save(buf, format="PNG")
         return buf.getvalue()
