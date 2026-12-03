@@ -286,14 +286,21 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
                     items.extend(bot._extract_items(acc))
                 if bot._is_voltx_enabled():
                     try:
-                        vx_services = await bot.voltx.live_access()
                         vx_by_rng: dict[str, set[str]] = {}
-                        for s_item in vx_services:
+                        for s_item in await bot.voltx.live_access():
                             sid = str(s_item.get("sid") or "").strip()
                             for rng in s_item.get("ranges") or []:
                                 r_str = str(rng).strip()
                                 if r_str:
                                     vx_by_rng.setdefault(r_str, set()).add(sid or "All Platforms")
+                        try:
+                            for h in await bot.voltx.console():
+                                r_str = str(h.get("range") or "").strip()
+                                sid = str(h.get("sid") or "").strip()
+                                if r_str and r_str != "-":
+                                    vx_by_rng.setdefault(r_str, set()).add(sid or "All Platforms")
+                        except VoltxError:
+                            pass
                         for r_str, sids in vx_by_rng.items():
                             c_name = country_for_range(r_str)
                             items.append({

@@ -19,6 +19,7 @@ from db import BotDatabase
 from mk_catalog import (
     RANGE_RATES,
     SERVICE_CHOICES,
+    country_for_range,
     find_country_by_label,
     flag_for_number,
     format_country_with_flag,
@@ -654,8 +655,56 @@ class TelegramBotHandler:
                         "style": "success" if vx_on else "danger",
                     }
                 ],
+                [
+                    {
+                        "text": "🔄 Sync & Test Voltx",
+                        "callback_data": "api_test:voltx",
+                        "style": "primary",
+                    }
+                ],
             ]
         }
+
+    async def _sync_voltx_ranges(self) -> tuple[int, str]:
+        """Fetch live services/ranges from Voltx /liveaccess + /console and sync as S2: dynamic ranges."""
+        if not self.voltx.is_configured:
+            return 0, "VOLTX_API_KEY not set"
+        vx_by_rng: dict[str, set[str]] = {}
+        err_msg = ""
+        try:
+            for s_item in await self.voltx.live_access():
+                sid = str(s_item.get("sid") or "").strip()
+                for rng in s_item.get("ranges") or []:
+                    r_str = str(rng).strip()
+                    if r_str:
+                        vx_by_rng.setdefault(r_str, set()).add(sid or "All Platforms")
+        except VoltxError as exc:
+            err_msg = f"{exc.status_code}: {exc.message}"
+
+        try:
+            for h in await self.voltx.console():
+                r_str = str(h.get("range") or "").strip()
+                sid = str(h.get("sid") or "").strip()
+                if r_str and r_str != "-":
+                    vx_by_rng.setdefault(r_str, set()).add(sid or "All Platforms")
+        except VoltxError as exc:
+            if not err_msg:
+                err_msg = f"{exc.status_code}: {exc.message}"
+
+        if not vx_by_rng:
+            return 0, err_msg or "No active ranges returned"
+
+        items = [
+            {
+                "range": f"S2:{r_str}",
+                "country": f"{country_for_range(r_str)} 2",
+                "services": ", ".join(sorted(sids)),
+                "health": "good",
+            }
+            for r_str, sids in vx_by_rng.items()
+        ]
+        self.db.sync_mk_ranges(items)
+        return len(items), ""
 
     def _is_withdraw_method_enabled(self, method: str) -> bool:
         default_val = "on" if method in ("bKash", "Nagad") else "off"
@@ -1224,6 +1273,10 @@ class TelegramBotHandler:
             dyn_rows = self.db.get_dynamic_ranges()
             inc_mk = self._is_mk_enabled()
             inc_vx = self._is_voltx_enabled()
+            if inc_vx and not any(str(r.get("range_code", "")).startswith("S2:") and r.get("is_active", 1) for r in dyn_rows):
+                cnt, _ = await self._sync_voltx_ranges()
+                if cnt > 0:
+                    dyn_rows = self.db.get_dynamic_ranges()
             if text in get_all_services(dyn_rows) and text not in hidden_services:
                 hidden_ranges = self.db.get_hidden_ranges()
                 visible = [
@@ -1830,7 +1883,15 @@ class TelegramBotHandler:
                     return
                 new_val = "off" if self._is_voltx_enabled() else "on"
                 self.db.set_setting("api_voltx_enabled", new_val)
-                await self.answer_callback(cb_id, f"Voltx SMS: {new_val.upper()}")
+                if new_val == "on":
+                    cnt, err = await self._sync_voltx_ranges()
+                    await self.answer_callback(
+                        cb_id,
+                        f"Voltx ON ({cnt} ranges)" if cnt else f"Voltx ON (sync: {err})",
+                        show_alert=bool(err and not cnt),
+                    )
+                else:
+                    await self.answer_callback(cb_id, "Voltx SMS: OFF")
             else:
                 await self.answer_callback(cb_id)
                 return
@@ -1846,6 +1907,15 @@ class TelegramBotHandler:
                     ),
                     reply_markup=self._admin_api_providers_keyboard(),
                 )
+            return
+
+        if data == "api_test:voltx" and self._is_admin(user_id):
+            cnt, err = await self._sync_voltx_ranges()
+            self._hot_ranges_cache.clear()
+            if cnt > 0:
+                await self.answer_callback(cb_id, f"✅ Voltx OK! Synced {cnt} live ranges.", show_alert=True)
+            else:
+                await self.answer_callback(cb_id, f"❌ Voltx Error: {err}", show_alert=True)
             return
 
         if data.startswith("wm_toggle:") and self._is_admin(user_id):
