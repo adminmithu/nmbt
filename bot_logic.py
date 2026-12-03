@@ -2442,7 +2442,7 @@ class TelegramBotHandler:
         )
         card_markup = number_card_inline_keyboard(
             service_name=svc,
-            full_number=assigned["number"],
+            numbers=assigned["number"],
             cc_removed=cc_removed,
             otp_group_url=self.otp_group_url,
             country=assigned["range_name"],
