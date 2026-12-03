@@ -177,6 +177,7 @@ class BotDatabase:
                     status TEXT NOT NULL DEFAULT 'pending',
                     expires_at TEXT,
                     card_message_id INTEGER NOT NULL DEFAULT 0,
+                    provider TEXT NOT NULL DEFAULT 'mk',
                     created_at INTEGER NOT NULL
                 );
 
@@ -282,6 +283,7 @@ class BotDatabase:
             },
             "mk_requests": {
                 "card_message_id": "INTEGER NOT NULL DEFAULT 0",
+                "provider": "TEXT NOT NULL DEFAULT 'mk'",
             },
         }
         for table, cols in migrations.items():
@@ -953,25 +955,31 @@ class BotDatabase:
                 (clean_num, country or range_code or "Unknown", user_id, now, now),
             )
 
-    def save_mk_requests_batch(self, rows: list[tuple[int, int, str, str, str, str, str, int]]) -> None:
-        """Save multiple MK requests in a single DB transaction."""
+    def save_mk_requests_batch(self, rows: list[tuple[Any, ...]]) -> None:
+        """Save multiple provider requests in a single DB transaction."""
         if not rows:
             return
         now = int(time.time())
         req_params: list[tuple[Any, ...]] = []
         num_params: list[tuple[Any, ...]] = []
-        for req_id, uid, number, country, range_code, service_name, expires_at, card_msg_id in rows:
+        for row in rows:
+            if len(row) >= 9:
+                req_id, uid, number, country, range_code, service_name, expires_at, card_msg_id, provider = row[:9]
+            else:
+                req_id, uid, number, country, range_code, service_name, expires_at, card_msg_id = row[:8]
+                provider = "mk"
             clean_num = number.strip().lstrip("+")
-            req_params.append((req_id, uid, clean_num, country or "Unknown", range_code, service_name, expires_at, card_msg_id, now))
+            req_params.append((req_id, uid, clean_num, country or "Unknown", range_code, service_name, expires_at, card_msg_id, provider, now))
             num_params.append((clean_num, country or range_code or "Unknown", uid, now, now))
         with self._connect() as conn:
             conn.executemany(
                 """
-                INSERT INTO mk_requests (request_id, user_id, number, country, range_code, service_name, status, expires_at, card_message_id, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                INSERT INTO mk_requests (request_id, user_id, number, country, range_code, service_name, status, expires_at, card_message_id, provider, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
                 ON CONFLICT(request_id) DO UPDATE SET
                     status = 'pending',
                     expires_at = excluded.expires_at,
+                    provider = excluded.provider,
                     card_message_id = CASE
                         WHEN excluded.card_message_id > 0 THEN excluded.card_message_id
                         ELSE mk_requests.card_message_id
@@ -997,7 +1005,7 @@ class BotDatabase:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT request_id, user_id, number, country, range_code, service_name, status, card_message_id, created_at
+                SELECT request_id, user_id, number, country, range_code, service_name, status, card_message_id, provider, created_at
                 FROM mk_requests
                 WHERE status NOT IN ('expired', 'not_found')
                   AND created_at >= ?

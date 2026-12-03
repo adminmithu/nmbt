@@ -27,6 +27,7 @@ from mk_catalog import (
     get_default_user_rate,
 )
 from mk_client import MKNetworkClient, MKNetworkError
+from voltx_client import VoltxClient, VoltxError
 
 logger = logging.getLogger("mk-telegram-bot")
 
@@ -115,11 +116,18 @@ def service_countries_keyboard(
     hidden_ranges: set[str] | None = None,
     hot_ranges: set[str] | None = None,
     dynamic_rows: list[dict[str, Any]] | None = None,
+    include_mk: bool = True,
+    include_voltx: bool = True,
 ) -> dict[str, Any]:
     hidden = hidden_ranges or set()
     hot = hot_ranges or set()
     countries = [
-        c for c in get_countries_for_service(service_name, dynamic_rows=dynamic_rows)
+        c for c in get_countries_for_service(
+            service_name,
+            dynamic_rows=dynamic_rows,
+            include_mk=include_mk,
+            include_voltx=include_voltx,
+        )
         if c.range_code not in hidden
     ]
     countries.sort(key=lambda c: 0 if (c.range_code in hot or c.country.lower() in hot) else 1)
@@ -302,13 +310,14 @@ def admin_panel_keyboard(
             [{"text": "Set Limit", "style": "success"}, {"text": "Set Rate", "style": "success"}],
             [{"text": "Global Rate %", "style": "success"}, {"text": "User Rate %", "style": "success"}],
             [{"text": "Min Withdraw", "style": "success"}, {"text": "Withdraw Methods", "style": "primary"}],
-            [{"text": "Set Notice", "style": "primary"}, {"text": "Broadcast", "style": "success"}],
-            [{"text": "Ban / Unban", "style": "danger"}, {"text": "Hide / Show", "style": "primary"}],
-            [{"text": "Delete Range", "style": "danger"}, {"text": "Backup DB", "style": "primary"}],
-            [{"text": "Full Report", "style": "primary"}, {"text": "Reset Used", "style": "danger"}],
-            [{"text": "Clear Available", "style": "danger"}, group_btn],
-            [radar_btn, maint_btn],
-            [{"text": "Restart Bot", "style": "danger"}, {"text": "Back to Menu", "style": "danger"}],
+            [{"text": "API Providers", "style": "primary"}, {"text": "Set Notice", "style": "primary"}],
+            [{"text": "Broadcast", "style": "success"}, {"text": "Ban / Unban", "style": "danger"}],
+            [{"text": "Hide / Show", "style": "primary"}, {"text": "Delete Range", "style": "danger"}],
+            [{"text": "Backup DB", "style": "primary"}, {"text": "Full Report", "style": "primary"}],
+            [{"text": "Reset Used", "style": "danger"}, {"text": "Clear Available", "style": "danger"}],
+            [group_btn, radar_btn],
+            [maint_btn, {"text": "Restart Bot", "style": "danger"}],
+            [{"text": "Back to Menu", "style": "danger"}],
         ],
         "resize_keyboard": True,
     }
@@ -328,6 +337,7 @@ class TelegramBotHandler:
         self.db = db
         self.client = client
         self.mk = MKNetworkClient(client)
+        self.voltx = VoltxClient(client)
         self.token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.admin_ids = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
         self.support_contact = os.getenv("SUPPORT_CONTACT", "@YourSupportUsername").strip()
@@ -496,21 +506,32 @@ class TelegramBotHandler:
         for row in self.db.get_dynamic_ranges():
             if row.get("is_active") and "excellent" in str(row.get("health") or "").lower():
                 hot.add(str(row["range_code"]))
-        if not self.mk.is_configured:
-            self._hot_ranges_cache[service_name] = (now, set(hot))
-            return hot
-        q_val = service_name if service_name != "All Platforms" else None
-        try:
-            radar_data = await self.mk.radar(q=q_val, limit=100, charts=False)
-            for it in self._extract_items(radar_data):
-                rng = str(it.get("range") or it.get("range_code") or "").strip()
-                cty = str(it.get("country") or "").strip().lower()
-                if rng:
-                    hot.add(rng)
-                if cty:
-                    hot.add(cty)
-        except MKNetworkError:
-            pass
+        if self._is_mk_enabled():
+            q_val = service_name if service_name != "All Platforms" else None
+            try:
+                radar_data = await self.mk.radar(q=q_val, limit=100, charts=False)
+                for it in self._extract_items(radar_data):
+                    rng = str(it.get("range") or it.get("range_code") or "").strip()
+                    cty = str(it.get("country") or "").strip().lower()
+                    if rng:
+                        hot.add(rng)
+                    if cty:
+                        hot.add(cty)
+            except MKNetworkError:
+                pass
+        if self._is_voltx_enabled():
+            try:
+                vx_services = await self.voltx.live_access()
+                for s_item in vx_services:
+                    sid = str(s_item.get("sid") or "")
+                    if service_name == "All Platforms" or service_name.lower() in sid.lower() or sid.lower() in service_name.lower():
+                        for rng in s_item.get("ranges") or []:
+                            if rng:
+                                r_clean = str(rng).strip()
+                                hot.add(r_clean)
+                                hot.add(f"S2:{r_clean}")
+            except VoltxError:
+                pass
         self._hot_ranges_cache[service_name] = (now, set(hot))
         return hot
 
@@ -604,6 +625,37 @@ class TelegramBotHandler:
 
     def _is_radar_feed_enabled(self) -> bool:
         return self.db.get_setting("radar_group_enabled", "on") != "off"
+
+    def _is_mk_enabled(self) -> bool:
+        return self.mk.is_configured and self.db.get_setting("api_mk_enabled", "on") != "off"
+
+    def _is_voltx_enabled(self) -> bool:
+        default_val = "on" if self.voltx.is_configured else "off"
+        return self.voltx.is_configured and self.db.get_setting("api_voltx_enabled", default_val) != "off"
+
+    def _admin_api_providers_keyboard(self) -> dict[str, Any]:
+        mk_on = self._is_mk_enabled()
+        vx_on = self._is_voltx_enabled()
+        mk_cfg = "" if self.mk.is_configured else " (No Key)"
+        vx_cfg = "" if self.voltx.is_configured else " (No Key)"
+        return {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": f"MK Network: {'ON' if mk_on else 'OFF'}{mk_cfg}",
+                        "callback_data": "api_toggle:mk",
+                        "style": "success" if mk_on else "danger",
+                    }
+                ],
+                [
+                    {
+                        "text": f"Voltx SMS: {'ON' if vx_on else 'OFF'}{vx_cfg}",
+                        "callback_data": "api_toggle:voltx",
+                        "style": "success" if vx_on else "danger",
+                    }
+                ],
+            ]
+        }
 
     def _is_withdraw_method_enabled(self, method: str) -> bool:
         default_val = "on" if method in ("bKash", "Nagad") else "off"
@@ -1170,10 +1222,14 @@ class TelegramBotHandler:
         if state == "choosing_service":
             hidden_services = self.db.get_hidden_services()
             dyn_rows = self.db.get_dynamic_ranges()
+            inc_mk = self._is_mk_enabled()
+            inc_vx = self._is_voltx_enabled()
             if text in get_all_services(dyn_rows) and text not in hidden_services:
                 hidden_ranges = self.db.get_hidden_ranges()
                 visible = [
-                    c for c in get_countries_for_service(text, dynamic_rows=dyn_rows)
+                    c for c in get_countries_for_service(
+                        text, dynamic_rows=dyn_rows, include_mk=inc_mk, include_voltx=inc_vx
+                    )
                     if c.range_code not in hidden_ranges
                 ]
                 if not visible:
@@ -1192,7 +1248,10 @@ class TelegramBotHandler:
                         f"🌍 <b>{html.escape(text)} — Select a Country:</b>\n"
                         "<i>🔥 = Active live OTPs / Excellent right now</i>"
                     ),
-                    reply_markup=service_countries_keyboard(text, hidden_ranges, hot_ranges, dyn_rows),
+                    reply_markup=service_countries_keyboard(
+                        text, hidden_ranges, hot_ranges, dyn_rows,
+                        include_mk=inc_mk, include_voltx=inc_vx,
+                    ),
                 )
                 return
 
@@ -1214,7 +1273,10 @@ class TelegramBotHandler:
             await self.send_message(
                 chat_id,
                 "⚠️ That country is unavailable or hidden. Please choose from the buttons below:",
-                reply_markup=service_countries_keyboard(svc, hidden_ranges, dynamic_rows=dyn_rows),
+                reply_markup=service_countries_keyboard(
+                    svc, hidden_ranges, dynamic_rows=dyn_rows,
+                    include_mk=self._is_mk_enabled(), include_voltx=self._is_voltx_enabled(),
+                ),
             )
             return
 
@@ -1554,6 +1616,18 @@ class TelegramBotHandler:
             )
             return
 
+        if text == "API Providers" and is_admin:
+            await self.send_message(
+                chat_id,
+                (
+                    "🔌 <b>API Providers Control</b>\n"
+                    "Tap any provider to turn it <b>ON</b> or <b>OFF</b>.\n"
+                    "<i>If both are ON, bot uses MK Network first and auto-falls back to Voltx SMS if out of stock.</i>"
+                ),
+                reply_markup=self._admin_api_providers_keyboard(),
+            )
+            return
+
         if text == "Hide / Show" and is_admin:
             self._user_state[user_id] = "admin_hide_pick_service"
             await self.send_message(
@@ -1739,6 +1813,39 @@ class TelegramBotHandler:
         if data == "work_history":
             await self.answer_callback(cb_id, "📊 Generating Work History...")
             await self._send_work_history_xlsx(chat_id, user_id, full_name)
+            return
+
+        if data.startswith("api_toggle:") and self._is_admin(user_id):
+            prov = data.split(":", 1)[1]
+            if prov == "mk":
+                if not self.mk.is_configured:
+                    await self.answer_callback(cb_id, "⚠️ Set MK_API_KEY in Render Environment first!", show_alert=True)
+                    return
+                new_val = "off" if self._is_mk_enabled() else "on"
+                self.db.set_setting("api_mk_enabled", new_val)
+                await self.answer_callback(cb_id, f"MK Network: {new_val.upper()}")
+            elif prov == "voltx":
+                if not self.voltx.is_configured:
+                    await self.answer_callback(cb_id, "⚠️ Set VOLTX_API_KEY in Render Environment first!", show_alert=True)
+                    return
+                new_val = "off" if self._is_voltx_enabled() else "on"
+                self.db.set_setting("api_voltx_enabled", new_val)
+                await self.answer_callback(cb_id, f"Voltx SMS: {new_val.upper()}")
+            else:
+                await self.answer_callback(cb_id)
+                return
+            self._hot_ranges_cache.clear()
+            if message_id:
+                await self.edit_message_text(
+                    chat_id,
+                    message_id,
+                    (
+                        "🔌 <b>API Providers Control</b>\n"
+                        "Tap any provider to turn it <b>ON</b> or <b>OFF</b>.\n"
+                        "<i>If both are ON, bot uses MK Network first and auto-falls back to Voltx SMS if out of stock.</i>"
+                    ),
+                    reply_markup=self._admin_api_providers_keyboard(),
+                )
             return
 
         if data.startswith("wm_toggle:") and self._is_admin(user_id):
@@ -2088,7 +2195,10 @@ class TelegramBotHandler:
         is_admin = self._is_admin(user_id)
         svc = service_name or self._user_service.get(user_id) or "Any Service"
 
-        if self.mk.is_configured:
+        use_mk = self._is_mk_enabled()
+        use_voltx = self._is_voltx_enabled()
+
+        if use_mk or use_voltx:
             user_limit = self.db.get_user_number_limit(user_id)
             if not is_admin:
                 rem = self._check_cooldown(user_id, seconds=1.0)
@@ -2132,7 +2242,21 @@ class TelegramBotHandler:
                 )
                 loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
 
-            target_range = await self._pick_mk_range(range_name, svc)
+            is_vx_range = bool(range_name and (range_name.startswith("S2:") or range_name.startswith("VX:")))
+            if is_vx_range:
+                target_range = range_name
+            else:
+                target_range = await self._pick_mk_range(range_name, svc) if use_mk else (range_name.strip() if range_name else None)
+            if not target_range and use_voltx:
+                try:
+                    for s_item in await self.voltx.live_access():
+                        rngs = s_item.get("ranges") or []
+                        if rngs:
+                            target_range = f"S2:{rngs[0]}"
+                            is_vx_range = True
+                            break
+                except VoltxError:
+                    pass
             if not target_range:
                 if loading_msg_id:
                     await self.edit_message_text(chat_id, loading_msg_id, "⚠️ No active range found right now. Please try again later.")
@@ -2144,25 +2268,39 @@ class TelegramBotHandler:
                     )
                 return
 
-            # Reserve `user_limit` (1 to 15) numbers in parallel with global semaphore + 429 retry
-            async def _reserve_one() -> dict[str, Any] | MKNetworkError:
-                async with self._mk_reserve_sem:
-                    for attempt in range(2):
+            # Reserve `user_limit` (1 to 15) numbers using active provider(s)
+            async def _reserve_one(slot: int) -> tuple[str, dict[str, Any]] | MKNetworkError | VoltxError:
+                last_err: MKNetworkError | VoltxError = MKNetworkError(500, "Failed to reserve")
+                if use_mk and not is_vx_range:
+                    async with self._mk_reserve_sem:
+                        for attempt in range(2):
+                            try:
+                                res = await self.mk.get_number(target_range)
+                                return ("mk", res)
+                            except MKNetworkError as exc:
+                                last_err = exc
+                                if exc.status_code == 429 and attempt == 0:
+                                    await asyncio.sleep(0.6)
+                                    continue
+                                break
+                if use_voltx:
+                    vx_rid = target_range[3:] if target_range.startswith(("S2:", "VX:")) else target_range
+                    async with self._mk_reserve_sem:
                         try:
-                            return await self.mk.get_number(target_range)
-                        except MKNetworkError as exc:
-                            if exc.status_code == 429 and attempt == 0:
-                                await asyncio.sleep(0.6)
-                                continue
-                            return exc
-                return MKNetworkError(500, "Failed to reserve")
+                            res = await self.voltx.get_number(vx_rid)
+                            res = dict(res)
+                            res["_slot"] = slot
+                            return ("voltx", res)
+                        except VoltxError as exc:
+                            last_err = exc
+                return last_err
 
-            batch_results = await asyncio.gather(*(_reserve_one() for _ in range(user_limit)))
-            success_items = [r for r in batch_results if isinstance(r, dict)]
+            batch_results = await asyncio.gather(*(_reserve_one(i) for i in range(user_limit)))
+            success_items = [r for r in batch_results if isinstance(r, tuple)]
             if not success_items:
-                first_err = next((r for r in batch_results if isinstance(r, MKNetworkError)), None)
+                first_err = next((r for r in batch_results if isinstance(r, (MKNetworkError, VoltxError))), None)
                 err_msg = (
-                    f"⚠️ MK Error ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
+                    f"⚠️ API Error ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
                     if (is_admin and first_err)
                     else "⚠️ No numbers available for this country right now. Please try another country."
                 )
@@ -2176,14 +2314,18 @@ class TelegramBotHandler:
                     )
                 return
 
-            allocated: list[tuple[int, str, str, str]] = []
-            for res in success_items:
-                req_id = int(res.get("request_id", 0))
-                full_num = str(res.get("full_number") or res.get("number") or "").lstrip("+")
+            allocated: list[tuple[int, str, str, str, str]] = []
+            base_vx_id = int(time.time() * 1000) * 100
+            for prov, res in success_items:
+                full_num = str(res.get("full_number") or res.get("no_plus_number") or res.get("number") or "").lstrip("+")
                 cty = str(res.get("country") or target_range)
                 exp = str(res.get("expires_at") or "")
+                if prov == "voltx":
+                    req_id = base_vx_id + int(res.get("_slot", 0))
+                else:
+                    req_id = int(res.get("request_id", 0))
                 if req_id and full_num:
-                    allocated.append((req_id, full_num, cty, exp))
+                    allocated.append((req_id, full_num, cty, exp, prov))
 
             if not allocated:
                 if loading_msg_id:
@@ -2236,8 +2378,8 @@ class TelegramBotHandler:
 
             self._last_range[user_id] = target_range
             batch_rows = [
-                (req_id, user_id, full_num, cty, target_range, svc, exp, card_msg_id)
-                for req_id, full_num, cty, exp in allocated
+                (req_id, user_id, full_num, cty, target_range, svc, exp, card_msg_id, prov)
+                for req_id, full_num, cty, exp, prov in allocated
             ]
             asyncio.create_task(asyncio.to_thread(self.db.save_mk_requests_batch, batch_rows))
             return

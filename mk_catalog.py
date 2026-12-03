@@ -86,8 +86,10 @@ def get_all_services(dynamic_rows: list[dict] | None = None) -> list[str]:
 def get_countries_for_service(
     service_name: str,
     dynamic_rows: list[dict] | None = None,
+    include_mk: bool = True,
+    include_voltx: bool = True,
 ) -> list[CountryRange]:
-    """Return CountryRange items for a service, merged with live MK dynamic_ranges."""
+    """Return CountryRange items for a service, merged with live MK/Voltx dynamic_ranges."""
     dyn_by_code: dict[str, dict] = {}
     if dynamic_rows:
         for row in dynamic_rows:
@@ -96,23 +98,29 @@ def get_countries_for_service(
     result: list[CountryRange] = []
     seen_codes: set[str] = set()
 
-    for c in MK_CATALOG:
-        seen_codes.add(c.range_code)
-        dyn = dyn_by_code.get(c.range_code)
-        # If MK sync has run and explicitly marked this range inactive (removed), skip it
-        if dyn is not None and not dyn.get("is_active", 1):
-            continue
-        if service_name == "All Platforms" or service_name in c.services:
-            result.append(c)
+    if include_mk:
+        for c in MK_CATALOG:
+            seen_codes.add(c.range_code)
+            dyn = dyn_by_code.get(c.range_code)
+            # If MK sync has run and explicitly marked this range inactive (removed), skip it
+            if dyn is not None and not dyn.get("is_active", 1):
+                continue
+            if service_name == "All Platforms" or service_name in c.services:
+                result.append(c)
 
-    # Append any brand-new ranges discovered from MK /access_list
+    # Append any brand-new ranges discovered from MK /access_list or Voltx /liveaccess
     if dynamic_rows:
         for row in dynamic_rows:
             code = str(row["range_code"])
+            is_vx = code.startswith("S2:") or code.startswith("VX:")
+            if is_vx and not include_voltx:
+                continue
+            if not is_vx and not include_mk:
+                continue
             if code in seen_codes or not row.get("is_active", 1):
                 continue
             country = str(row.get("country") or "Unknown").strip()
-            flag, _ = format_country_with_flag(country)
+            flag, _ = format_country_with_flag(country, code[3:] if is_vx else code)
             svcs_raw = str(row.get("services") or "All Platforms")
             if "all" in svcs_raw.lower():
                 svcs = _ALL
@@ -135,8 +143,9 @@ def find_country_by_label(
     if dynamic_rows:
         for row in dynamic_rows:
             code = str(row["range_code"])
+            is_vx = code.startswith("S2:") or code.startswith("VX:")
             country = str(row.get("country") or "Unknown").strip()
-            flag, _ = format_country_with_flag(country)
+            flag, _ = format_country_with_flag(country, code[3:] if is_vx else code)
             lbl = f"{flag} {country}"
             if lbl.lower() == clean or country.lower() == clean or code.lower() == clean:
                 return CountryRange(lbl, country, code, _ALL)
@@ -232,6 +241,43 @@ def flag_for_number(number: str) -> str:
         if digits.startswith(prefix):
             return flag
     return "🌍"
+
+
+_PREFIX_COUNTRIES: dict[str, str] = {
+    "880": "Bangladesh", "855": "Cambodia", "856": "Laos", "998": "Uzbekistan", "996": "Kyrgyzstan",
+    "995": "Georgia", "994": "Azerbaijan", "993": "Turkmenistan", "992": "Tajikistan", "977": "Nepal",
+    "976": "Mongolia", "975": "Bhutan", "974": "Qatar", "973": "Bahrain", "972": "Israel",
+    "971": "UAE", "970": "Palestine", "968": "Oman", "967": "Yemen", "966": "Saudi Arabia",
+    "965": "Kuwait", "964": "Iraq", "963": "Syria", "962": "Jordan", "961": "Lebanon",
+    "598": "Uruguay", "595": "Paraguay", "593": "Ecuador", "591": "Bolivia", "509": "Haiti",
+    "507": "Panama", "506": "Costa Rica", "505": "Nicaragua", "504": "Honduras", "503": "El Salvador",
+    "502": "Guatemala", "380": "Ukraine", "375": "Belarus", "373": "Moldova", "372": "Estonia",
+    "371": "Latvia", "370": "Lithuania", "358": "Finland", "353": "Ireland", "351": "Portugal",
+    "297": "Aruba", "265": "Malawi", "263": "Zimbabwe", "260": "Zambia", "258": "Mozambique",
+    "257": "Burundi", "256": "Uganda", "255": "Tanzania", "254": "Kenya", "252": "Somalia",
+    "251": "Ethiopia", "250": "Rwanda", "249": "Sudan", "244": "Angola", "241": "Gabon",
+    "237": "Cameroon", "234": "Nigeria", "233": "Ghana", "232": "Sierra Leone", "231": "Liberia",
+    "229": "Benin", "228": "Togo", "227": "Niger", "226": "Burkina Faso", "225": "Ivory Coast",
+    "224": "Guinea", "223": "Mali", "222": "Mauritania", "221": "Senegal", "220": "Gambia",
+    "218": "Libya", "216": "Tunisia", "213": "Algeria", "212": "Morocco", "98": "Iran",
+    "95": "Myanmar", "94": "Sri Lanka", "93": "Afghanistan", "92": "Pakistan", "91": "India",
+    "90": "Turkey", "86": "China", "84": "Vietnam", "82": "South Korea", "81": "Japan",
+    "66": "Thailand", "65": "Singapore", "64": "New Zealand", "63": "Philippines", "62": "Indonesia",
+    "61": "Australia", "60": "Malaysia", "58": "Venezuela", "57": "Colombia", "56": "Chile",
+    "55": "Brazil", "54": "Argentina", "53": "Cuba", "52": "Mexico", "51": "Peru",
+    "49": "Germany", "48": "Poland", "47": "Norway", "46": "Sweden", "45": "Denmark",
+    "44": "United Kingdom", "43": "Austria", "41": "Switzerland", "40": "Romania", "39": "Italy",
+    "36": "Hungary", "34": "Spain", "33": "France", "32": "Belgium", "31": "Netherlands",
+    "30": "Greece", "27": "South Africa", "20": "Egypt", "7": "Russia", "1": "USA",
+}
+
+
+def country_for_range(number: str) -> str:
+    digits = str(number or "").strip().lstrip("+")
+    for prefix, _flag in _PREFIX_FLAGS:
+        if digits.startswith(prefix) and prefix in _PREFIX_COUNTRIES:
+            return _PREFIX_COUNTRIES[prefix]
+    return "Unknown"
 
 
 def format_country_with_flag(country: str, number: str = "") -> tuple[str, str]:

@@ -26,8 +26,9 @@ from formatter import (
     format_radar_feed_message,
     format_user_otp_message,
 )
-from mk_catalog import format_country_with_flag, get_default_user_rate, get_rate_for_number
+from mk_catalog import country_for_range, format_country_with_flag, get_default_user_rate, get_rate_for_number
 from mk_client import MKNetworkError
+from voltx_client import VoltxError
 
 load_dotenv()
 
@@ -153,10 +154,13 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
             await asyncio.gather(_send_user(), _send_group(), asyncio.to_thread(_persist))
 
     while not stop_event.is_set():
-        if bot.mk.is_configured:
-            active_reqs = await asyncio.to_thread(db.get_active_mk_requests)
-            if active_reqs:
-                req_map = {int(r["request_id"]): r for r in active_reqs}
+        active_reqs = await asyncio.to_thread(db.get_active_mk_requests)
+        if active_reqs:
+            mk_reqs = [r for r in active_reqs if (r.get("provider") or "mk") == "mk"]
+            vx_reqs = [r for r in active_reqs if r.get("provider") == "voltx"]
+
+            if mk_reqs and bot.mk.is_configured:
+                req_map = {int(r["request_id"]): r for r in mk_reqs}
                 all_ids = list(req_map.keys())
                 chunks = [all_ids[i : i + 100] for i in range(0, len(all_ids), 100)]
                 try:
@@ -181,7 +185,6 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                                 and not db.card_has_received_otp(req_info["user_id"], card_msg_id)
                             ):
                                 card_reqs = db.get_mk_requests_by_card(req_info["user_id"], card_msg_id)
-                                # Only expire the card once ALL numbers on this card are expired/not_found
                                 all_done = all(r["status"] in ("expired", "not_found") for r in card_reqs) if card_reqs else True
                                 if all_done:
                                     nums_for_card = card_reqs or [req_info]
@@ -234,6 +237,35 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                 except Exception as exc:
                     logger.exception("Unexpected MK poll error: %s", exc)
 
+            if vx_reqs and bot.voltx.is_configured:
+                try:
+                    otps = await bot.voltx.success_otp()
+                    vx_by_num = {str(r["number"]).lstrip("+"): r for r in vx_reqs}
+                    vx_tasks: list[asyncio.Task[None]] = []
+                    for otp_item in otps:
+                        num = str(otp_item.get("number") or "").lstrip("+")
+                        req_info = vx_by_num.get(num)
+                        if not req_info:
+                            continue
+                        m = {
+                            "sms_id": f"vx:{otp_item.get('otp_id') or ''}",
+                            "full_sms": str(otp_item.get("message") or ""),
+                            "otp_code": "",
+                            "received_at": str(otp_item.get("time") or ""),
+                        }
+                        vx_tasks.append(asyncio.create_task(_deliver_otp(req_info, {"full_number": num, "country": req_info["country"]}, m)))
+                    if vx_tasks:
+                        await asyncio.gather(*vx_tasks, return_exceptions=True)
+
+                    now_ts = int(__import__("time").time())
+                    for r in vx_reqs:
+                        if now_ts - int(r.get("created_at") or now_ts) >= 900:
+                            db.update_mk_request_status(int(r["request_id"]), "expired")
+                except VoltxError as exc:
+                    logger.warning("Voltx /success-otp error (%s): %s", exc.status_code, exc.message)
+                except Exception as exc:
+                    logger.exception("Unexpected Voltx poll error: %s", exc)
+
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=max(1.5, MK_POLL_INTERVAL_SECONDS))
         except asyncio.TimeoutError:
@@ -246,10 +278,32 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
     last_api_error: int | None = None
 
     while not stop_event.is_set():
-        if bot.mk.is_configured:
+        if bot._is_mk_enabled() or bot._is_voltx_enabled():
             try:
-                acc = await bot.mk.access_list(limit=500)
-                items = bot._extract_items(acc)
+                items: list[dict[str, Any]] = []
+                if bot._is_mk_enabled():
+                    acc = await bot.mk.access_list(limit=500)
+                    items.extend(bot._extract_items(acc))
+                if bot._is_voltx_enabled():
+                    try:
+                        vx_services = await bot.voltx.live_access()
+                        vx_by_rng: dict[str, set[str]] = {}
+                        for s_item in vx_services:
+                            sid = str(s_item.get("sid") or "").strip()
+                            for rng in s_item.get("ranges") or []:
+                                r_str = str(rng).strip()
+                                if r_str:
+                                    vx_by_rng.setdefault(r_str, set()).add(sid or "All Platforms")
+                        for r_str, sids in vx_by_rng.items():
+                            c_name = country_for_range(r_str)
+                            items.append({
+                                "range": f"S2:{r_str}",
+                                "country": f"{c_name} 2",
+                                "services": ", ".join(sorted(sids)),
+                                "health": "good",
+                            })
+                    except VoltxError as vx_exc:
+                        logger.warning("Voltx /liveaccess error: %s", vx_exc.message)
                 if items:
                     db.sync_mk_ranges(items)
 
@@ -364,13 +418,28 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
 
     while not stop_event.is_set():
         if (
-            bot.mk.is_configured
+            (bot._is_mk_enabled() or bot._is_voltx_enabled())
             and TELEGRAM_LOG_CHAT_ID
             and db.get_setting("radar_group_enabled", "on") != "off"
         ):
             try:
-                radar_data = await bot.mk.radar(limit=20, charts=False)
-                items = bot._extract_items(radar_data)
+                items: list[dict[str, Any]] = []
+                if bot._is_mk_enabled():
+                    radar_data = await bot.mk.radar(limit=20, charts=False)
+                    items.extend(bot._extract_items(radar_data))
+                if bot._is_voltx_enabled():
+                    try:
+                        vx_hits = await bot.voltx.console()
+                        for h in vx_hits[:20]:
+                            items.append({
+                                "id": f"vx:{h.get('time')}:{h.get('range')}:{h.get('sid')}",
+                                "sender": h.get("sid") or "SMS",
+                                "range": h.get("range") or "-",
+                                "message": h.get("message") or "-",
+                                "country": "",
+                            })
+                    except VoltxError as vx_exc:
+                        logger.warning("Voltx /console error: %s", vx_exc.message)
                 new_items: list[dict[str, Any]] = []
 
                 for it in items:
