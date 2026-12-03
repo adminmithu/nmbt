@@ -23,7 +23,7 @@ class VoltxClient:
         self.api_key = os.getenv("VOLTX_API_KEY", "").strip()
         self.base_url = os.getenv(
             "VOLTX_API_BASE_URL",
-            "https://api1.2009.cloud/MXS47FLFX8U/tnevs/@public/api",
+            "https://api.2oo9.cloud/MXS47FLFX8U/tnevs/@public/api",
         ).strip().rstrip("/")
 
     @property
