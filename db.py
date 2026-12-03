@@ -864,6 +864,14 @@ class BotDatabase:
             )
             return cur.rowcount
 
+    def remove_number(self, number: str) -> None:
+        clean_num = number.strip().lstrip("+")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE numbers SET status = 'removed', assigned_to = NULL WHERE number = ?",
+                (clean_num,),
+            )
+
     def get_recent_messages(self, limit: int = 10) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
