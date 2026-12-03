@@ -723,7 +723,7 @@ class TelegramBotHandler:
 
         is_new_user = self.db.upsert_user(user_id, full_name, username)
         is_admin = self._is_admin(user_id)
-        self.db.log_action(user_id, full_name, username, text[:80])
+        asyncio.create_task(asyncio.to_thread(self.db.log_action, user_id, full_name, username, text[:80]))
 
         if is_new_user and not is_admin and self.admin_ids:
             uname_str = f"@{html.escape(username)}" if username else "no username"
@@ -1701,7 +1701,7 @@ class TelegramBotHandler:
         message_id = msg.get("message_id")
         data = cb.get("data") or ""
         if data and data != "noop":
-            self.db.log_action(user_id, full_name, username, f"[btn] {data}")
+            asyncio.create_task(asyncio.to_thread(self.db.log_action, user_id, full_name, username, f"[btn] {data}"))
 
         if data == "verify_join":
             if await self._is_group_member(user_id):
