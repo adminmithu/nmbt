@@ -5,21 +5,113 @@ from __future__ import annotations
 import datetime
 import hashlib
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
 from typing import Any
 
 
-class BotDatabase:
-    """Thread-safe SQLite wrapper for number pool, OTP routing, and live traffic."""
+class _HybridRow(dict):
+    """Row supporting both dict-key access (row['col']) and positional access (row[0])."""
 
-    def __init__(self, db_path: str = "bot.db") -> None:
+    def __init__(self, cols: list[str], vals: tuple[Any, ...]) -> None:
+        super().__init__(zip(cols, vals))
+        self._vals = vals
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return self._vals[key]
+        return super().__getitem__(key)
+
+
+def _hybrid_row_factory(cursor: Any) -> Any:
+    cols = [d.name for d in (cursor.description or ())]
+    def _make(values: tuple[Any, ...]) -> _HybridRow:
+        return _HybridRow(cols, values)
+    return _make
+
+
+class _PgConnWrapper:
+    """Thin adapter so existing SQLite SQL in BotDatabase works transparently on PostgreSQL."""
+
+    def __init__(self, pool: Any) -> None:
+        self._pool = pool
+        self._conn = pool.getconn()
+
+    def __enter__(self) -> "_PgConnWrapper":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            if exc_type is not None:
+                self._conn.rollback()
+            else:
+                self._conn.commit()
+        finally:
+            self._pool.putconn(self._conn)
+
+    @staticmethod
+    def _translate_sql(sql: str) -> str:
+        s = sql.replace("?", "%s")
+        if "INSERT OR IGNORE" in s.upper():
+            s = re.sub(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT INTO", s, flags=re.IGNORECASE)
+            s = s.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        s = re.sub(
+            r"ROUND\s*\(\s*balance_bdt\s*\+\s*%s\s*,\s*4\s*\)",
+            "ROUND((balance_bdt + %s)::numeric, 4)",
+            s,
+            flags=re.IGNORECASE,
+        )
+        return s
+
+    @staticmethod
+    def _translate_ddl(sql: str) -> str:
+        s = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+        s = re.sub(r"\bINTEGER\b", "BIGINT", s)
+        s = re.sub(r"\bREAL\b", "DOUBLE PRECISION", s)
+        return s
+
+    def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> Any:
+        return self._conn.execute(self._translate_sql(sql), params)
+
+    def executemany(self, sql: str, seq_of_params: list[tuple[Any, ...]]) -> Any:
+        with self._conn.cursor() as cur:
+            cur.executemany(self._translate_sql(sql), seq_of_params)
+            return cur
+
+    def executescript(self, sql: str) -> None:
+        ddl = self._translate_ddl(sql)
+        for stmt in ddl.split(";"):
+            stmt_clean = stmt.strip()
+            if stmt_clean:
+                self._conn.execute(stmt_clean)
+
+
+class BotDatabase:
+    """Thread-safe SQLite / PostgreSQL wrapper for number pool, OTP routing, and live traffic."""
+
+    def __init__(self, db_path: str = "bot.db", database_url: str | None = None) -> None:
         self.db_path = db_path
-        Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.database_url = (database_url if database_url is not None else os.getenv("DATABASE_URL", "")).strip()
+        self._is_pg = bool(self.database_url)
+        self._pg_pool: Any = None
+        if self._is_pg:
+            from psycopg_pool import ConnectionPool
+
+            self._pg_pool = ConnectionPool(
+                self.database_url,
+                min_size=1,
+                max_size=10,
+                kwargs={"row_factory": _hybrid_row_factory},
+            )
+        else:
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self) -> Any:
+        if self._is_pg:
+            return _PgConnWrapper(self._pg_pool)
         conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
@@ -160,14 +252,14 @@ class BotDatabase:
             )
             self._migrate_columns(conn)
 
-    @staticmethod
-    def _migrate_columns(conn: sqlite3.Connection) -> None:
-        """Auto-add any missing columns to existing bot.db tables without losing data."""
+    def _migrate_columns(self, conn: Any) -> None:
+        """Auto-add any missing columns to existing tables without losing data."""
         migrations = {
             "users": {
                 "is_banned": "INTEGER NOT NULL DEFAULT 0",
                 "number_limit": "INTEGER NOT NULL DEFAULT 1",
                 "balance_bdt": "REAL NOT NULL DEFAULT 0",
+                "rate_multiplier": "REAL NOT NULL DEFAULT 1.0",
             },
             "numbers": {
                 "status": "TEXT NOT NULL DEFAULT 'available'",
@@ -186,10 +278,20 @@ class BotDatabase:
             },
         }
         for table, cols in migrations.items():
-            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if self._is_pg:
+                existing = {
+                    row["column_name"]
+                    for row in conn.execute(
+                        "SELECT column_name FROM information_schema.columns WHERE table_name = ?",
+                        (table,),
+                    ).fetchall()
+                }
+            else:
+                existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for col_name, col_def in cols.items():
                 if col_name not in existing:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_def}")
+                    ddl_def = _PgConnWrapper._translate_ddl(col_def) if self._is_pg else col_def
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {ddl_def}")
 
         # Seed initial starting balance (৳24.20 / $0.2420) once if not yet set
         init_bdt = os.getenv("INITIAL_EARNED_BDT", "24.20").strip()
@@ -1164,6 +1266,18 @@ class BotDatabase:
             row = conn.execute("SELECT balance_bdt FROM users WHERE user_id = ?", (user_id,)).fetchone()
         return float(row["balance_bdt"]) if row and row["balance_bdt"] is not None else 0.0
 
+    def get_user_rate_multiplier(self, user_id: int) -> float:
+        with self._connect() as conn:
+            row = conn.execute("SELECT rate_multiplier FROM users WHERE user_id = ?", (user_id,)).fetchone()
+        val = float(row["rate_multiplier"]) if row and row["rate_multiplier"] is not None else 1.0
+        return val if val >= 0 else 1.0
+
+    def set_user_rate_pct(self, user_id: int, pct: float | None) -> bool:
+        mult = 1.0 if pct is None else round(float(pct) / 100.0, 4)
+        with self._connect() as conn:
+            cur = conn.execute("UPDATE users SET rate_multiplier = ? WHERE user_id = ?", (mult, user_id))
+            return cur.rowcount > 0
+
     def adjust_user_balance(self, user_id: int, mode: str, amount: float) -> float | None:
         """Adjust user balance. mode: 'add', 'set'. Returns new balance or None if user missing."""
         with self._connect() as conn:
@@ -1356,6 +1470,16 @@ class BotDatabase:
     ) -> int:
         now = int(time.time())
         with self._connect() as conn:
+            if self._is_pg:
+                row = conn.execute(
+                    """
+                    INSERT INTO withdraw_requests (user_id, full_name, username, method, amount_bdt, account, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                    RETURNING id
+                    """,
+                    (user_id, full_name, username, method, round(float(amount_bdt), 2), account, now),
+                ).fetchone()
+                return int(row[0])
             cur = conn.execute(
                 """
                 INSERT INTO withdraw_requests (user_id, full_name, username, method, amount_bdt, account, status, created_at)

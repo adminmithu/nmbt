@@ -300,15 +300,15 @@ def admin_panel_keyboard(
             [{"text": "Live Traffic", "style": "primary"}, {"text": "Prime Whoami", "style": "primary"}],
             [{"text": "Active Orders", "style": "primary"}, {"text": "User Lookup", "style": "primary"}],
             [{"text": "Set Limit", "style": "success"}, {"text": "Set Rate", "style": "success"}],
-            [{"text": "Global Rate %", "style": "success"}, {"text": "Min Withdraw", "style": "success"}],
-            [{"text": "Withdraw Methods", "style": "primary"}, {"text": "Set Notice", "style": "primary"}],
-            [{"text": "Broadcast", "style": "success"}, {"text": "Ban / Unban", "style": "danger"}],
-            [{"text": "Hide / Show", "style": "primary"}, {"text": "Delete Range", "style": "danger"}],
-            [{"text": "Backup DB", "style": "primary"}, {"text": "Full Report", "style": "primary"}],
-            [{"text": "Reset Used", "style": "danger"}, {"text": "Clear Available", "style": "danger"}],
-            [group_btn, radar_btn],
-            [maint_btn, {"text": "Restart Bot", "style": "danger"}],
-            [{"text": "Back to Menu", "style": "danger"}],
+            [{"text": "Global Rate %", "style": "success"}, {"text": "User Rate %", "style": "success"}],
+            [{"text": "Min Withdraw", "style": "success"}, {"text": "Withdraw Methods", "style": "primary"}],
+            [{"text": "Set Notice", "style": "primary"}, {"text": "Broadcast", "style": "success"}],
+            [{"text": "Ban / Unban", "style": "danger"}, {"text": "Hide / Show", "style": "primary"}],
+            [{"text": "Delete Range", "style": "danger"}, {"text": "Backup DB", "style": "primary"}],
+            [{"text": "Full Report", "style": "primary"}, {"text": "Reset Used", "style": "danger"}],
+            [{"text": "Clear Available", "style": "danger"}, group_btn],
+            [radar_btn, maint_btn],
+            [{"text": "Restart Bot", "style": "danger"}, {"text": "Back to Menu", "style": "danger"}],
         ],
         "resize_keyboard": True,
     }
@@ -784,6 +784,7 @@ class TelegramBotHandler:
                 "awaiting_set_rate",
                 "awaiting_min_withdraw",
                 "awaiting_global_rate",
+                "awaiting_user_rate",
                 "awaiting_bot_notice",
                 "awaiting_user_balance",
                 "awaiting_user_lookup",
@@ -889,6 +890,11 @@ class TelegramBotHandler:
         if state == "awaiting_global_rate" and is_admin:
             self._user_state.pop(user_id, None)
             await self._process_global_rate(chat_id, text)
+            return
+
+        if state == "awaiting_user_rate" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_user_rate(chat_id, text)
             return
 
         if state == "awaiting_bot_notice" and is_admin:
@@ -1490,6 +1496,21 @@ class TelegramBotHandler:
                     f"Current: <b>{cur_str}</b>\n\n"
                     "Send a percentage of MK rate (e.g. <code>50</code> or <code>60</code>)\n"
                     "Or send <code>reset</code> to restore default country rates:"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text == "User Rate %" and is_admin:
+            self._user_state[user_id] = "awaiting_user_rate"
+            await self.send_message(
+                chat_id,
+                (
+                    "👤 <b>Per-User Rate % (Increase / Decrease)</b>\n\n"
+                    "Send <code>User_ID Percent</code> (default is <code>100</code>%):\n"
+                    "• <code>123456789 120</code> → 20% more per OTP\n"
+                    "• <code>123456789 80</code> → 20% less per OTP\n"
+                    "• <code>123456789 reset</code> → back to normal (100%)"
                 ),
                 reply_markup=cancel_keyboard(),
             )
@@ -3268,6 +3289,45 @@ class TelegramBotHandler:
             f"✅ Global User Rate set to <b>{pct:g}%</b> of MK rate (custom per-range overrides still apply).",
             reply_markup=self._admin_kb(),
         )
+
+    async def _process_user_rate(self, chat_id: int, raw: str) -> None:
+        parts = raw.strip().split()
+        if len(parts) != 2 or not parts[0].lstrip("-").isdigit():
+            await self.send_message(
+                chat_id,
+                "⚠️ Format: <code>User_ID Percent</code> (e.g. <code>123456789 120</code> or <code>123456789 reset</code>)",
+                reply_markup=self._admin_kb(),
+            )
+            return
+        target_uid = int(parts[0])
+        val_raw = parts[1].lower().rstrip("%")
+        if val_raw == "reset":
+            ok = self.db.set_user_rate_pct(target_uid, None)
+            msg = (
+                f"♻️ Reset rate for <code>{target_uid}</code> back to <b>100%</b>."
+                if ok
+                else f"❌ User <code>{target_uid}</code> not found in database."
+            )
+            await self.send_message(chat_id, msg, reply_markup=self._admin_kb())
+            return
+        try:
+            pct = round(float(val_raw), 2)
+            if pct < 0 or pct > 500:
+                raise ValueError
+        except ValueError:
+            await self.send_message(
+                chat_id,
+                "⚠️ Invalid percentage (0–500).",
+                reply_markup=self._admin_kb(),
+            )
+            return
+        ok = self.db.set_user_rate_pct(target_uid, pct)
+        msg = (
+            f"✅ Per-OTP rate for <code>{target_uid}</code> set to <b>{pct:g}%</b> of normal rate."
+            if ok
+            else f"❌ User <code>{target_uid}</code> not found in database."
+        )
+        await self.send_message(chat_id, msg, reply_markup=self._admin_kb())
 
     async def _process_bot_notice(self, chat_id: int, raw: str) -> None:
         txt = raw.strip()

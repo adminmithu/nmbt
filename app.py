@@ -98,7 +98,9 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                 default_user_bdt = get_default_user_rate(range_code, num)
         else:
             default_user_bdt = get_default_user_rate(range_code, num)
-        user_earn = db.get_effective_user_rate(range_code, default_user_bdt)
+        base_earn = db.get_effective_user_rate(range_code, default_user_bdt)
+        user_mult = db.get_user_rate_multiplier(int(req_info["user_id"]))
+        user_earn = round(base_earn * user_mult, 2)
         db.save_message(
             number=num,
             source=svc,
