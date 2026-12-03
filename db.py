@@ -1348,6 +1348,40 @@ class BotDatabase:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def get_user_earnings_breakdown(self, user_id: int) -> dict[str, Any]:
+        bdt = datetime.timezone(datetime.timedelta(hours=6))
+        now_bdt = datetime.datetime.now(bdt)
+        today_start = int(now_bdt.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        week_start = today_start - (6 * 86400)
+        month_start = int(now_bdt.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp())
+        with self._connect() as conn:
+            msg_row = conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS today_otps,
+                    COALESCE(SUM(CASE WHEN created_at >= ? THEN user_earned_bdt ELSE 0 END), 0) AS today_tk,
+                    COALESCE(SUM(CASE WHEN created_at >= ? THEN user_earned_bdt ELSE 0 END), 0) AS weekly_tk,
+                    COALESCE(SUM(CASE WHEN created_at >= ? THEN user_earned_bdt ELSE 0 END), 0) AS monthly_tk,
+                    COALESCE(SUM(user_earned_bdt), 0) AS lifetime_tk
+                FROM messages
+                WHERE user_id = ?
+                   OR (user_id IS NULL AND number IN (SELECT DISTINCT number FROM mk_requests WHERE user_id = ?))
+                """,
+                (today_start, today_start, week_start, month_start, user_id, user_id),
+            ).fetchone()
+            wd_row = conn.execute(
+                "SELECT COALESCE(SUM(amount_bdt), 0) AS paid_tk FROM withdraw_requests WHERE user_id = ? AND status = 'approved'",
+                (user_id,),
+            ).fetchone()
+        return {
+            "today_otps": int(msg_row["today_otps"] or 0) if msg_row else 0,
+            "today_tk": round(float(msg_row["today_tk"] or 0.0), 2) if msg_row else 0.0,
+            "weekly_tk": round(float(msg_row["weekly_tk"] or 0.0), 2) if msg_row else 0.0,
+            "monthly_tk": round(float(msg_row["monthly_tk"] or 0.0), 2) if msg_row else 0.0,
+            "lifetime_tk": round(float(msg_row["lifetime_tk"] or 0.0), 2) if msg_row else 0.0,
+            "withdrawn_tk": round(float(wd_row["paid_tk"] or 0.0), 2) if wd_row else 0.0,
+        }
+
     def get_user_total_otp_count(self, user_id: int) -> int:
         with self._connect() as conn:
             row = conn.execute(

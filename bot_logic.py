@@ -2892,6 +2892,10 @@ class TelegramBotHandler:
         u = info["user"]
         uname = f"@{html.escape(u['username'])}" if u.get("username") else "-"
         status = "🚫 BANNED" if u.get("is_banned") else "✅ ACTIVE"
+        uid = int(u["user_id"])
+        bal = round(float(u.get("balance_bdt") or 0.0), 2)
+        mult_pct = round(float(u.get("rate_multiplier") or 1.0) * 100.0, 1)
+        earn = self.db.get_user_earnings_breakdown(uid)
         lines = [
             "╔══════════════════════╗",
             "  🔍 <b>USER LOOKUP</b>",
@@ -2899,9 +2903,15 @@ class TelegramBotHandler:
             "",
             f"🪪 <b>Name:</b> {html.escape(u.get('full_name') or 'User')}",
             f"🔗 <b>Username:</b> {uname}",
-            f"🆔 <b>User ID:</b> <code>{u['user_id']}</code>",
+            f"🆔 <b>User ID:</b> <code>{uid}</code>",
             f"📌 <b>Status:</b> {status}",
-            f"🔢 <b>Number Limit:</b> <code>{u.get('number_limit') or 1}</code>",
+            f"🔢 <b>Number Limit:</b> <code>{u.get('number_limit') or 1}</code> | <b>Rate:</b> <code>{mult_pct:g}%</code>",
+            f"💰 <b>Current Balance:</b> <code>{bal:.2f} ৳</code>",
+            f"📱 <b>Today OTP:</b> <code>{earn['today_otps']}</code> (<code>{earn['today_tk']:.2f} ৳</code>)",
+            f"📅 <b>Weekly Income (7d):</b> <code>{earn['weekly_tk']:.2f} ৳</code>",
+            f"🗓 <b>Monthly Income:</b> <code>{earn['monthly_tk']:.2f} ৳</code>",
+            f"🏆 <b>Lifetime Income:</b> <code>{earn['lifetime_tk']:.2f} ৳</code>",
+            f"💸 <b>Total Withdrawn:</b> <code>{earn['withdrawn_tk']:.2f} ৳</code>",
             f"📞 <b>Total Numbers Taken:</b> <code>{info['total_requests']}</code>",
             f"📩 <b>Total Codes Received:</b> <code>{info['total_codes']}</code>",
         ]
