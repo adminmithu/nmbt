@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 
 from bot_logic import (
     TelegramBotHandler,
@@ -26,9 +26,9 @@ from formatter import (
     format_radar_feed_message,
     format_user_otp_message,
 )
+from ivas_client import IVASError
 from mk_catalog import country_for_range, format_country_with_flag, get_default_user_rate, get_rate_for_number
 from mk_client import MKNetworkError
-from voltx_client import VoltxError
 
 load_dotenv()
 
@@ -157,7 +157,6 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
         active_reqs = await asyncio.to_thread(db.get_active_mk_requests)
         if active_reqs:
             mk_reqs = [r for r in active_reqs if (r.get("provider") or "mk") == "mk"]
-            vx_reqs = [r for r in active_reqs if r.get("provider") == "voltx"]
 
             if mk_reqs and bot.mk.is_configured:
                 req_map = {int(r["request_id"]): r for r in mk_reqs}
@@ -237,35 +236,6 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                 except Exception as exc:
                     logger.exception("Unexpected MK poll error: %s", exc)
 
-            if vx_reqs and bot.voltx.is_configured:
-                try:
-                    otps = await bot.voltx.success_otp()
-                    vx_by_num = {str(r["number"]).lstrip("+"): r for r in vx_reqs}
-                    vx_tasks: list[asyncio.Task[None]] = []
-                    for otp_item in otps:
-                        num = str(otp_item.get("number") or "").lstrip("+")
-                        req_info = vx_by_num.get(num)
-                        if not req_info:
-                            continue
-                        m = {
-                            "sms_id": f"vx:{otp_item.get('otp_id') or ''}",
-                            "full_sms": str(otp_item.get("message") or ""),
-                            "otp_code": "",
-                            "received_at": str(otp_item.get("time") or ""),
-                        }
-                        vx_tasks.append(asyncio.create_task(_deliver_otp(req_info, {"full_number": num, "country": req_info["country"]}, m)))
-                    if vx_tasks:
-                        await asyncio.gather(*vx_tasks, return_exceptions=True)
-
-                    now_ts = int(__import__("time").time())
-                    for r in vx_reqs:
-                        if now_ts - int(r.get("created_at") or now_ts) >= 900:
-                            db.update_mk_request_status(int(r["request_id"]), "expired")
-                except VoltxError as exc:
-                    logger.warning("Voltx /success-otp error (%s): %s", exc.status_code, exc.message)
-                except Exception as exc:
-                    logger.exception("Unexpected Voltx poll error: %s", exc)
-
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=max(1.5, MK_POLL_INTERVAL_SECONDS))
         except asyncio.TimeoutError:
@@ -278,39 +248,10 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
     last_api_error: int | None = None
 
     while not stop_event.is_set():
-        if bot._is_mk_enabled() or bot._is_voltx_enabled():
+        if bot._is_mk_enabled():
             try:
-                items: list[dict[str, Any]] = []
-                if bot._is_mk_enabled():
-                    acc = await bot.mk.access_list(limit=500)
-                    items.extend(bot._extract_items(acc))
-                if bot._is_voltx_enabled():
-                    try:
-                        vx_by_rng: dict[str, set[str]] = {}
-                        for s_item in await bot.voltx.live_access():
-                            sid = str(s_item.get("sid") or "").strip()
-                            for rng in s_item.get("ranges") or []:
-                                r_str = str(rng).strip()
-                                if r_str:
-                                    vx_by_rng.setdefault(r_str, set()).add(sid or "All Platforms")
-                        try:
-                            for h in await bot.voltx.console():
-                                r_str = str(h.get("range") or "").strip()
-                                sid = str(h.get("sid") or "").strip()
-                                if r_str and r_str != "-":
-                                    vx_by_rng.setdefault(r_str, set()).add(sid or "All Platforms")
-                        except VoltxError:
-                            pass
-                        for r_str, sids in vx_by_rng.items():
-                            c_name = country_for_range(r_str)
-                            items.append({
-                                "range": f"S2:{r_str}",
-                                "country": f"{c_name} 2",
-                                "services": ", ".join(sorted(sids)),
-                                "health": "good",
-                            })
-                    except VoltxError as vx_exc:
-                        logger.warning("Voltx /liveaccess error: %s", vx_exc.message)
+                acc = await bot.mk.access_list(limit=500)
+                items = bot._extract_items(acc)
                 if items:
                     db.sync_mk_ranges(items)
 
@@ -425,28 +366,13 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
 
     while not stop_event.is_set():
         if (
-            (bot._is_mk_enabled() or bot._is_voltx_enabled())
+            bot._is_mk_enabled()
             and TELEGRAM_LOG_CHAT_ID
             and db.get_setting("radar_group_enabled", "on") != "off"
         ):
             try:
-                items: list[dict[str, Any]] = []
-                if bot._is_mk_enabled():
-                    radar_data = await bot.mk.radar(limit=20, charts=False)
-                    items.extend(bot._extract_items(radar_data))
-                if bot._is_voltx_enabled():
-                    try:
-                        vx_hits = await bot.voltx.console()
-                        for h in vx_hits[:20]:
-                            items.append({
-                                "id": f"vx:{h.get('time')}:{h.get('range')}:{h.get('sid')}",
-                                "sender": h.get("sid") or "SMS",
-                                "range": h.get("range") or "-",
-                                "message": h.get("message") or "-",
-                                "country": "",
-                            })
-                    except VoltxError as vx_exc:
-                        logger.warning("Voltx /console error: %s", vx_exc.message)
+                radar_data = await bot.mk.radar(limit=20, charts=False)
+                items = bot._extract_items(radar_data)
                 new_items: list[dict[str, Any]] = []
 
                 for it in items:
@@ -522,6 +448,61 @@ async def _daily_midnight_report_loop(bot: TelegramBotHandler, stop_event: async
             pass
 
 
+async def _ivas_sync_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
+    """Sync IVAS assigned numbers & recent messages every 65s (within 10 req/min limit) when enabled."""
+    thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
+    while not stop_event.is_set():
+        if bot._is_ivas_enabled():
+            try:
+                await bot.sync_ivas_numbers()
+                res = await bot.ivas.get_messages(per_page=100)
+                for m in reversed(res.get("data") or []):
+                    num = str(m.get("number") or "").strip().lstrip("+")
+                    src = str(m.get("source") or "Service").strip()
+                    msg_txt = str(m.get("message") or "").strip()
+                    rng_name = str(m.get("range_name") or "Unknown").strip()
+                    rec_at = str(m.get("received_at") or "").strip()
+                    sms_key = f"ivas:{num}:{src}:{rec_at}:{msg_txt[:40]}"
+                    if not await asyncio.to_thread(db.mark_sms_id_seen, sms_key):
+                        continue
+                    otp = extract_otp(msg_txt)
+                    owner_id = await asyncio.to_thread(db.get_number_owner, num)
+                    rate_bdt, rate_usd = get_rate_for_number(rng_name, num)
+                    user_earn = 0.0
+                    if owner_id is not None:
+                        default_user_bdt = get_default_user_rate(rng_name, num)
+                        base_earn = db.get_effective_user_rate(rng_name, default_user_bdt)
+                        user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
+                    await asyncio.to_thread(
+                        db.save_message,
+                        num, src, msg_txt, otp, rec_at, rng_name, rate_bdt, rate_usd, owner_id, user_earn,
+                    )
+                    payload = {"source": src, "number": num, "range_name": rng_name, "message": msg_txt}
+                    if owner_id is not None:
+                        u_txt, u_otp = format_user_otp_message(payload)
+                        await bot.send_message(
+                            owner_id,
+                            u_txt,
+                            reply_markup=user_otp_inline_keyboard(otp or u_otp, added_tk=user_earn),
+                        )
+                    if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+                        g_txt, g_otp = format_otp_group_message(payload)
+                        await bot.send_message(
+                            TELEGRAM_LOG_CHAT_ID,
+                            g_txt,
+                            reply_markup=otp_group_inline_keyboard(otp or g_otp, bot.bot_username),
+                            message_thread_id=thread_id,
+                        )
+            except IVASError as exc:
+                logger.warning("IVAS sync error (%s): %s", exc.status_code, exc.message)
+            except Exception as exc:
+                logger.warning("IVAS sync unexpected error: %s", exc)
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=65)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if not TELEGRAM_BOT_TOKEN:
@@ -573,16 +554,17 @@ async def lifespan(app: FastAPI):
         mk_monitor_task = asyncio.create_task(_supervise("mk_monitor", lambda: _mk_monitor_loop(bot, stop_event)))
         radar_task = asyncio.create_task(_supervise("mk_radar_forward", lambda: _mk_radar_forward_loop(bot, stop_event)))
         daily_report_task = asyncio.create_task(_supervise("daily_midnight_report", lambda: _daily_midnight_report_loop(bot, stop_event)))
-        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task):
+        ivas_task = asyncio.create_task(_supervise("ivas_sync", lambda: _ivas_sync_loop(bot, stop_event)))
+        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task):
             task.add_done_callback(_on_task_done)
 
         try:
             yield
         finally:
             stop_event.set()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task):
                 task.cancel()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task):
                 try:
                     await task
                 except asyncio.CancelledError:
@@ -609,6 +591,80 @@ async def root() -> dict[str, Any]:
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health() -> dict[str, Any]:
     return {"ok": True, **db.get_stats()}
+
+
+@app.post("/webhook/ivas")
+async def ivas_webhook(request: Request) -> dict[str, Any]:
+    bot: TelegramBotHandler | None = getattr(app.state, "bot", None)
+    if not bot:
+        raise HTTPException(status_code=503, detail="Bot not ready")
+
+    raw_body = await request.body()
+    ts = request.headers.get("X-IVAS-Timestamp", "")
+    sig = request.headers.get("X-IVAS-Signature", "")
+    if not bot.ivas.verify_webhook_signature(ts, sig, raw_body):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+
+    delivery_id = request.headers.get("X-IVAS-Delivery", "")
+    if delivery_id and not await asyncio.to_thread(db.mark_delivery_seen, delivery_id):
+        return {"ok": True, "duplicate": True}
+
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+
+    event = str(body.get("event") or "")
+    data = body.get("data") or {}
+    thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
+
+    if event == "number.assigned":
+        num = str(data.get("number") or "").strip().lstrip("+")
+        rng = str(data.get("range_name") or "Unknown").strip()
+        if num:
+            await asyncio.to_thread(db.bulk_upsert_numbers, [(num, rng)])
+    elif event == "number.removed":
+        num = str(data.get("number") or "").strip().lstrip("+")
+        if num:
+            await asyncio.to_thread(db.remove_number, num)
+    elif event == "message.received":
+        num = str(data.get("number") or "").strip().lstrip("+")
+        src = str(data.get("source") or "Service").strip()
+        msg_txt = str(data.get("message") or "").strip()
+        rng_name = str(data.get("range_name") or "Unknown").strip()
+        rec_at = str(data.get("received_at") or "").strip()
+        sms_key = f"ivas:{num}:{src}:{rec_at}:{msg_txt[:40]}"
+        if await asyncio.to_thread(db.mark_sms_id_seen, sms_key):
+            otp = extract_otp(msg_txt)
+            owner_id = await asyncio.to_thread(db.get_number_owner, num)
+            rate_bdt, rate_usd = get_rate_for_number(rng_name, num)
+            user_earn = 0.0
+            if owner_id is not None:
+                default_user_bdt = get_default_user_rate(rng_name, num)
+                base_earn = db.get_effective_user_rate(rng_name, default_user_bdt)
+                user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
+            await asyncio.to_thread(
+                db.save_message,
+                num, src, msg_txt, otp, rec_at, rng_name, rate_bdt, rate_usd, owner_id, user_earn,
+            )
+            payload = {"source": src, "number": num, "range_name": rng_name, "message": msg_txt}
+            if owner_id is not None:
+                u_txt, u_otp = format_user_otp_message(payload)
+                await bot.send_message(
+                    owner_id,
+                    u_txt,
+                    reply_markup=user_otp_inline_keyboard(otp or u_otp, added_tk=user_earn),
+                )
+            if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+                g_txt, g_otp = format_otp_group_message(payload)
+                await bot.send_message(
+                    TELEGRAM_LOG_CHAT_ID,
+                    g_txt,
+                    reply_markup=otp_group_inline_keyboard(otp or g_otp, bot.bot_username),
+                    message_thread_id=thread_id,
+                )
+
+    return {"ok": True}
 
 
 if __name__ == "__main__":

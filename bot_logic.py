@@ -27,8 +27,8 @@ from mk_catalog import (
     get_countries_for_service,
     get_default_user_rate,
 )
+from ivas_client import IVASClient, IVASError
 from mk_client import MKNetworkClient, MKNetworkError
-from voltx_client import VoltxClient, VoltxError
 
 logger = logging.getLogger("mk-telegram-bot")
 
@@ -118,7 +118,6 @@ def service_countries_keyboard(
     hot_ranges: set[str] | None = None,
     dynamic_rows: list[dict[str, Any]] | None = None,
     include_mk: bool = True,
-    include_voltx: bool = True,
 ) -> dict[str, Any]:
     hidden = hidden_ranges or set()
     hot = hot_ranges or set()
@@ -127,7 +126,7 @@ def service_countries_keyboard(
             service_name,
             dynamic_rows=dynamic_rows,
             include_mk=include_mk,
-            include_voltx=include_voltx,
+            include_voltx=False,
         )
         if c.range_code not in hidden
     ]
@@ -338,7 +337,7 @@ class TelegramBotHandler:
         self.db = db
         self.client = client
         self.mk = MKNetworkClient(client)
-        self.voltx = VoltxClient(client)
+        self.ivas = IVASClient(client)
         self.token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.admin_ids = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
         self.support_contact = os.getenv("SUPPORT_CONTACT", "@YourSupportUsername").strip()
@@ -520,19 +519,6 @@ class TelegramBotHandler:
                         hot.add(cty)
             except MKNetworkError:
                 pass
-        if self._is_voltx_enabled():
-            try:
-                vx_services = await self.voltx.live_access()
-                for s_item in vx_services:
-                    sid = str(s_item.get("sid") or "")
-                    if service_name == "All Platforms" or service_name.lower() in sid.lower() or sid.lower() in service_name.lower():
-                        for rng in s_item.get("ranges") or []:
-                            if rng:
-                                r_clean = str(rng).strip()
-                                hot.add(r_clean)
-                                hot.add(f"S2:{r_clean}")
-            except VoltxError:
-                pass
         self._hot_ranges_cache[service_name] = (now, set(hot))
         return hot
 
@@ -630,15 +616,15 @@ class TelegramBotHandler:
     def _is_mk_enabled(self) -> bool:
         return self.mk.is_configured and self.db.get_setting("api_mk_enabled", "on") != "off"
 
-    def _is_voltx_enabled(self) -> bool:
-        default_val = "on" if self.voltx.is_configured else "off"
-        return self.voltx.is_configured and self.db.get_setting("api_voltx_enabled", default_val) != "off"
+    def _is_ivas_enabled(self) -> bool:
+        default_val = "on" if self.ivas.is_configured else "off"
+        return self.ivas.is_configured and self.db.get_setting("api_ivas_enabled", default_val) != "off"
 
     def _admin_api_providers_keyboard(self) -> dict[str, Any]:
         mk_on = self._is_mk_enabled()
-        vx_on = self._is_voltx_enabled()
+        iv_on = self._is_ivas_enabled()
         mk_cfg = "" if self.mk.is_configured else " (No Key)"
-        vx_cfg = "" if self.voltx.is_configured else " (No Key)"
+        iv_cfg = "" if self.ivas.is_configured else " (No Key)"
         return {
             "inline_keyboard": [
                 [
@@ -650,61 +636,46 @@ class TelegramBotHandler:
                 ],
                 [
                     {
-                        "text": f"Voltx SMS: {'ON' if vx_on else 'OFF'}{vx_cfg}",
-                        "callback_data": "api_toggle:voltx",
-                        "style": "success" if vx_on else "danger",
+                        "text": f"IVAS SMS: {'ON' if iv_on else 'OFF'}{iv_cfg}",
+                        "callback_data": "api_toggle:ivas",
+                        "style": "success" if iv_on else "danger",
                     }
                 ],
                 [
                     {
-                        "text": "🔄 Sync & Test Voltx",
-                        "callback_data": "api_test:voltx",
+                        "text": "🔄 Sync IVAS",
+                        "callback_data": "api_test:ivas",
                         "style": "primary",
                     }
                 ],
             ]
         }
 
-    async def _sync_voltx_ranges(self) -> tuple[int, str]:
-        """Fetch live services/ranges from Voltx /liveaccess + /console and sync as S2: dynamic ranges."""
-        if not self.voltx.is_configured:
-            return 0, "VOLTX_API_KEY not set"
-        vx_by_rng: dict[str, set[str]] = {}
-        err_msg = ""
+    async def sync_ivas_numbers(self) -> tuple[int, str]:
+        """Pull assigned numbers from IVAS GET /numbers into local numbers pool."""
+        if not self.ivas.is_configured:
+            return 0, "IVAS_API_KEY not set"
+        items: list[tuple[str, str]] = []
         try:
-            for s_item in await self.voltx.live_access():
-                sid = str(s_item.get("sid") or "").strip()
-                for rng in s_item.get("ranges") or []:
-                    r_str = str(rng).strip()
-                    if r_str:
-                        vx_by_rng.setdefault(r_str, set()).add(sid or "All Platforms")
-        except VoltxError as exc:
-            err_msg = f"{exc.status_code}: {exc.message}"
-
-        try:
-            for h in await self.voltx.console():
-                r_str = str(h.get("range") or "").strip()
-                sid = str(h.get("sid") or "").strip()
-                if r_str and r_str != "-":
-                    vx_by_rng.setdefault(r_str, set()).add(sid or "All Platforms")
-        except VoltxError as exc:
-            if not err_msg:
-                err_msg = f"{exc.status_code}: {exc.message}"
-
-        if not vx_by_rng:
-            return 0, err_msg or "No active ranges returned"
-
-        items = [
-            {
-                "range": f"S2:{r_str}",
-                "country": f"{country_for_range(r_str)} 2",
-                "services": ", ".join(sorted(sids)),
-                "health": "good",
-            }
-            for r_str, sids in vx_by_rng.items()
-        ]
-        self.db.sync_mk_ranges(items)
-        return len(items), ""
+            page = 1
+            while page <= 5:
+                res = await self.ivas.get_numbers(page=page, per_page=100)
+                rows = res.get("data") or []
+                for r in rows:
+                    num = str(r.get("number") or "").strip().lstrip("+")
+                    rng = str(r.get("range_name") or "Unknown").strip()
+                    if num:
+                        items.append((num, rng))
+                pag = res.get("pagination") or {}
+                if page >= int(pag.get("last_page") or 1):
+                    break
+                page += 1
+        except IVASError as exc:
+            return 0, f"{exc.status_code}: {exc.message}"
+        if not items:
+            return 0, "No numbers on IVAS account"
+        added = self.db.bulk_upsert_numbers(items)
+        return len(items), f"synced {len(items)} (new: {added})"
 
     def _is_withdraw_method_enabled(self, method: str) -> bool:
         default_val = "on" if method in ("bKash", "Nagad") else "off"
@@ -1272,19 +1243,40 @@ class TelegramBotHandler:
             hidden_services = self.db.get_hidden_services()
             dyn_rows = self.db.get_dynamic_ranges()
             inc_mk = self._is_mk_enabled()
-            inc_vx = self._is_voltx_enabled()
-            if inc_vx and not any(str(r.get("range_code", "")).startswith("S2:") and r.get("is_active", 1) for r in dyn_rows):
-                cnt, _ = await self._sync_voltx_ranges()
-                if cnt > 0:
-                    dyn_rows = self.db.get_dynamic_ranges()
             if text in get_all_services(dyn_rows) and text not in hidden_services:
                 hidden_ranges = self.db.get_hidden_ranges()
                 visible = [
                     c for c in get_countries_for_service(
-                        text, dynamic_rows=dyn_rows, include_mk=inc_mk, include_voltx=inc_vx
+                        text, dynamic_rows=dyn_rows, include_mk=inc_mk, include_voltx=False
                     )
                     if c.range_code not in hidden_ranges
                 ]
+                if not visible and self._is_ivas_enabled():
+                    stock = [r for r in self.db.list_all_ranges_stock() if int(r.get("avail") or 0) > 0]
+                    if not stock:
+                        await self.sync_ivas_numbers()
+                        stock = [r for r in self.db.list_all_ranges_stock() if int(r.get("avail") or 0) > 0]
+                    if stock:
+                        self._user_service[user_id] = text
+                        self._user_state[user_id] = "choosing_service_country"
+                        rows: list[list[dict[str, str]]] = []
+                        row: list[dict[str, str]] = []
+                        for s in stock:
+                            rname = str(s["range_name"])
+                            avail = int(s["avail"])
+                            row.append({"text": f"{rname} ({avail})", "style": "primary"})
+                            if len(row) == 2:
+                                rows.append(row)
+                                row = []
+                        if row:
+                            rows.append(row)
+                        rows.append([{"text": "Back to Menu", "style": "danger"}])
+                        await self.send_message(
+                            chat_id,
+                            f"🌍 <b>{html.escape(text)} — Select a Country:</b>",
+                            reply_markup={"keyboard": rows, "resize_keyboard": True},
+                        )
+                        return
                 if not visible:
                     await self.send_message(
                         chat_id,
@@ -1303,7 +1295,7 @@ class TelegramBotHandler:
                     ),
                     reply_markup=service_countries_keyboard(
                         text, hidden_ranges, hot_ranges, dyn_rows,
-                        include_mk=inc_mk, include_voltx=inc_vx,
+                        include_mk=inc_mk,
                     ),
                 )
                 return
@@ -1323,12 +1315,23 @@ class TelegramBotHandler:
                     changed=True,
                 )
                 return
+            m_pool = _RANGE_BTN_PATTERN.match(text)
+            if m_pool and self._is_ivas_enabled():
+                self._user_state.pop(user_id, None)
+                await self._assign_and_reply(
+                    chat_id,
+                    user_id,
+                    range_name=m_pool.group(1).strip(),
+                    service_name=svc,
+                    changed=True,
+                )
+                return
             await self.send_message(
                 chat_id,
                 "⚠️ That country is unavailable or hidden. Please choose from the buttons below:",
                 reply_markup=service_countries_keyboard(
                     svc, hidden_ranges, dynamic_rows=dyn_rows,
-                    include_mk=self._is_mk_enabled(), include_voltx=self._is_voltx_enabled(),
+                    include_mk=self._is_mk_enabled(),
                 ),
             )
             return
@@ -1674,8 +1677,7 @@ class TelegramBotHandler:
                 chat_id,
                 (
                     "🔌 <b>API Providers Control</b>\n"
-                    "Tap any provider to turn it <b>ON</b> or <b>OFF</b>.\n"
-                    "<i>If both are ON, bot uses MK Network first and auto-falls back to Voltx SMS if out of stock.</i>"
+                    "Tap any provider to turn it <b>ON</b> or <b>OFF</b>."
                 ),
                 reply_markup=self._admin_api_providers_keyboard(),
             )
@@ -1877,21 +1879,21 @@ class TelegramBotHandler:
                 new_val = "off" if self._is_mk_enabled() else "on"
                 self.db.set_setting("api_mk_enabled", new_val)
                 await self.answer_callback(cb_id, f"MK Network: {new_val.upper()}")
-            elif prov == "voltx":
-                if not self.voltx.is_configured:
-                    await self.answer_callback(cb_id, "⚠️ Set VOLTX_API_KEY in Render Environment first!", show_alert=True)
+            elif prov == "ivas":
+                if not self.ivas.is_configured:
+                    await self.answer_callback(cb_id, "⚠️ Set IVAS_API_KEY in Render Environment first!", show_alert=True)
                     return
-                new_val = "off" if self._is_voltx_enabled() else "on"
-                self.db.set_setting("api_voltx_enabled", new_val)
+                new_val = "off" if self._is_ivas_enabled() else "on"
+                self.db.set_setting("api_ivas_enabled", new_val)
                 if new_val == "on":
-                    cnt, err = await self._sync_voltx_ranges()
+                    cnt, info_msg = await self.sync_ivas_numbers()
                     await self.answer_callback(
                         cb_id,
-                        f"Voltx ON ({cnt} ranges)" if cnt else f"Voltx ON (sync: {err})",
-                        show_alert=bool(err and not cnt),
+                        f"IVAS ON ({info_msg})" if cnt else f"IVAS ON ({info_msg})",
+                        show_alert=True,
                     )
                 else:
-                    await self.answer_callback(cb_id, "Voltx SMS: OFF")
+                    await self.answer_callback(cb_id, "IVAS SMS: OFF")
             else:
                 await self.answer_callback(cb_id)
                 return
@@ -1902,20 +1904,18 @@ class TelegramBotHandler:
                     message_id,
                     (
                         "🔌 <b>API Providers Control</b>\n"
-                        "Tap any provider to turn it <b>ON</b> or <b>OFF</b>.\n"
-                        "<i>If both are ON, bot uses MK Network first and auto-falls back to Voltx SMS if out of stock.</i>"
+                        "Tap any provider to turn it <b>ON</b> or <b>OFF</b>."
                     ),
                     reply_markup=self._admin_api_providers_keyboard(),
                 )
             return
 
-        if data == "api_test:voltx" and self._is_admin(user_id):
-            cnt, err = await self._sync_voltx_ranges()
-            self._hot_ranges_cache.clear()
+        if data == "api_test:ivas" and self._is_admin(user_id):
+            cnt, info_msg = await self.sync_ivas_numbers()
             if cnt > 0:
-                await self.answer_callback(cb_id, f"✅ Voltx OK! Synced {cnt} live ranges.", show_alert=True)
+                await self.answer_callback(cb_id, f"✅ IVAS OK! {info_msg}", show_alert=True)
             else:
-                await self.answer_callback(cb_id, f"❌ Voltx Error: {err}", show_alert=True)
+                await self.answer_callback(cb_id, f"❌ IVAS Error: {info_msg}", show_alert=True)
             return
 
         if data.startswith("wm_toggle:") and self._is_admin(user_id):
@@ -2265,10 +2265,7 @@ class TelegramBotHandler:
         is_admin = self._is_admin(user_id)
         svc = service_name or self._user_service.get(user_id) or "Any Service"
 
-        use_mk = self._is_mk_enabled()
-        use_voltx = self._is_voltx_enabled()
-
-        if use_mk or use_voltx:
+        if self._is_mk_enabled():
             user_limit = self.db.get_user_number_limit(user_id)
             if not is_admin:
                 rem = self._check_cooldown(user_id, seconds=1.0)
@@ -2312,21 +2309,7 @@ class TelegramBotHandler:
                 )
                 loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
 
-            is_vx_range = bool(range_name and (range_name.startswith("S2:") or range_name.startswith("VX:")))
-            if is_vx_range:
-                target_range = range_name
-            else:
-                target_range = await self._pick_mk_range(range_name, svc) if use_mk else (range_name.strip() if range_name else None)
-            if not target_range and use_voltx:
-                try:
-                    for s_item in await self.voltx.live_access():
-                        rngs = s_item.get("ranges") or []
-                        if rngs:
-                            target_range = f"S2:{rngs[0]}"
-                            is_vx_range = True
-                            break
-                except VoltxError:
-                    pass
+            target_range = await self._pick_mk_range(range_name, svc)
             if not target_range:
                 if loading_msg_id:
                     await self.edit_message_text(chat_id, loading_msg_id, "⚠️ No active range found right now. Please try again later.")
@@ -2338,39 +2321,24 @@ class TelegramBotHandler:
                     )
                 return
 
-            # Reserve `user_limit` (1 to 15) numbers using active provider(s)
-            async def _reserve_one(slot: int) -> tuple[str, dict[str, Any]] | MKNetworkError | VoltxError:
-                last_err: MKNetworkError | VoltxError = MKNetworkError(500, "Failed to reserve")
-                if use_mk and not is_vx_range:
-                    async with self._mk_reserve_sem:
-                        for attempt in range(2):
-                            try:
-                                res = await self.mk.get_number(target_range)
-                                return ("mk", res)
-                            except MKNetworkError as exc:
-                                last_err = exc
-                                if exc.status_code == 429 and attempt == 0:
-                                    await asyncio.sleep(0.6)
-                                    continue
-                                break
-                if use_voltx:
-                    vx_rid = target_range[3:] if target_range.startswith(("S2:", "VX:")) else target_range
-                    async with self._mk_reserve_sem:
+            async def _reserve_one() -> dict[str, Any] | MKNetworkError:
+                async with self._mk_reserve_sem:
+                    for attempt in range(2):
                         try:
-                            res = await self.voltx.get_number(vx_rid)
-                            res = dict(res)
-                            res["_slot"] = slot
-                            return ("voltx", res)
-                        except VoltxError as exc:
-                            last_err = exc
-                return last_err
+                            return await self.mk.get_number(target_range)
+                        except MKNetworkError as exc:
+                            if exc.status_code == 429 and attempt == 0:
+                                await asyncio.sleep(0.6)
+                                continue
+                            return exc
+                return MKNetworkError(500, "Failed to reserve")
 
-            batch_results = await asyncio.gather(*(_reserve_one(i) for i in range(user_limit)))
-            success_items = [r for r in batch_results if isinstance(r, tuple)]
+            batch_results = await asyncio.gather(*(_reserve_one() for _ in range(user_limit)))
+            success_items = [r for r in batch_results if isinstance(r, dict)]
             if not success_items:
-                first_err = next((r for r in batch_results if isinstance(r, (MKNetworkError, VoltxError))), None)
+                first_err = next((r for r in batch_results if isinstance(r, MKNetworkError)), None)
                 err_msg = (
-                    f"⚠️ API Error ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
+                    f"⚠️ MK Error ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
                     if (is_admin and first_err)
                     else "⚠️ No numbers available for this country right now. Please try another country."
                 )
@@ -2384,18 +2352,14 @@ class TelegramBotHandler:
                     )
                 return
 
-            allocated: list[tuple[int, str, str, str, str]] = []
-            base_vx_id = int(time.time() * 1000) * 100
-            for prov, res in success_items:
-                full_num = str(res.get("full_number") or res.get("no_plus_number") or res.get("number") or "").lstrip("+")
+            allocated: list[tuple[int, str, str, str]] = []
+            for res in success_items:
+                req_id = int(res.get("request_id", 0))
+                full_num = str(res.get("full_number") or res.get("number") or "").lstrip("+")
                 cty = str(res.get("country") or target_range)
                 exp = str(res.get("expires_at") or "")
-                if prov == "voltx":
-                    req_id = base_vx_id + int(res.get("_slot", 0))
-                else:
-                    req_id = int(res.get("request_id", 0))
                 if req_id and full_num:
-                    allocated.append((req_id, full_num, cty, exp, prov))
+                    allocated.append((req_id, full_num, cty, exp))
 
             if not allocated:
                 if loading_msg_id:
@@ -2448,8 +2412,8 @@ class TelegramBotHandler:
 
             self._last_range[user_id] = target_range
             batch_rows = [
-                (req_id, user_id, full_num, cty, target_range, svc, exp, card_msg_id, prov)
-                for req_id, full_num, cty, exp, prov in allocated
+                (req_id, user_id, full_num, cty, target_range, svc, exp, card_msg_id, "mk")
+                for req_id, full_num, cty, exp in allocated
             ]
             asyncio.create_task(asyncio.to_thread(self.db.save_mk_requests_batch, batch_rows))
             return
