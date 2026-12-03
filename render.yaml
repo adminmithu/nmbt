@@ -26,7 +26,7 @@ services:
       - key: MK_API_BASE_URL
         value: https://mknetworkbd.com/api/v3/public
       - key: MK_POLL_INTERVAL_SECONDS
-        value: "2.0"
+        value: "1.0"
       - key: AUTO_REMOVE_UNUSED_MINUTES
         value: "60"
       - key: DB_PATH

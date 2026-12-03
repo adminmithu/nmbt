@@ -44,7 +44,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_LOG_CHAT_ID = os.getenv("TELEGRAM_LOG_CHAT_ID", "").strip()
 TELEGRAM_THREAD_ID = os.getenv("TELEGRAM_THREAD_ID", "").strip()
 AUTO_REMOVE_UNUSED_MINUTES = int(os.getenv("AUTO_REMOVE_UNUSED_MINUTES", "60"))
-MK_POLL_INTERVAL_SECONDS = float(os.getenv("MK_POLL_INTERVAL_SECONDS", "2.0"))
+MK_POLL_INTERVAL_SECONDS = float(os.getenv("MK_POLL_INTERVAL_SECONDS", "1.0"))
 DB_PATH = os.getenv("DB_PATH", "bot.db").strip()
 
 db = BotDatabase(DB_PATH)
@@ -79,7 +79,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
 
     async def _deliver_otp(req_info: dict[str, Any], item: dict[str, Any], m: dict[str, Any]) -> None:
         sms_id = str(m.get("sms_id") or "")
-        if not db.mark_sms_id_seen(sms_id):
+        if not await asyncio.to_thread(db.mark_sms_id_seen, sms_id):
             return
 
         full_sms = str(m.get("full_sms") or "")
@@ -101,18 +101,6 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
         base_earn = db.get_effective_user_rate(range_code, default_user_bdt)
         user_mult = db.get_user_rate_multiplier(int(req_info["user_id"]))
         user_earn = round(base_earn * user_mult, 2)
-        db.save_message(
-            number=num,
-            source=svc,
-            message=full_sms or f"OTP: {otp or ''}",
-            otp=otp,
-            received_at=str(m.get("received_at") or ""),
-            range_name=country,
-            rate_bdt=rate_bdt,
-            rate_usd=rate_usd,
-            user_id=int(req_info["user_id"]),
-            user_earned_bdt=user_earn,
-        )
 
         payload = {
             "source": svc,
@@ -123,7 +111,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
         user_text, user_otp = format_user_otp_message(payload)
         final_otp = otp or user_otp
 
-        async with tg_sem:
+        async def _send_user() -> None:
             try:
                 await bot.send_message(
                     req_info["user_id"],
@@ -133,6 +121,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
             except Exception as exc:
                 logger.warning("Failed to deliver OTP to user %s: %s", req_info["user_id"], exc)
 
+        async def _send_group() -> None:
             if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
                 try:
                     group_text, _ = format_otp_group_message(payload)
@@ -146,9 +135,26 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                 except Exception as exc:
                     logger.warning("Failed to deliver OTP to group %s: %s", TELEGRAM_LOG_CHAT_ID, exc)
 
+        def _persist() -> None:
+            db.save_message(
+                number=num,
+                source=svc,
+                message=full_sms or f"OTP: {otp or ''}",
+                otp=otp,
+                received_at=str(m.get("received_at") or ""),
+                range_name=country,
+                rate_bdt=rate_bdt,
+                rate_usd=rate_usd,
+                user_id=int(req_info["user_id"]),
+                user_earned_bdt=user_earn,
+            )
+
+        async with tg_sem:
+            await asyncio.gather(_send_user(), _send_group(), asyncio.to_thread(_persist))
+
     while not stop_event.is_set():
         if bot.mk.is_configured:
-            active_reqs = db.get_active_mk_requests()
+            active_reqs = await asyncio.to_thread(db.get_active_mk_requests)
             if active_reqs:
                 req_map = {int(r["request_id"]): r for r in active_reqs}
                 all_ids = list(req_map.keys())

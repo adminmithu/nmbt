@@ -109,6 +109,7 @@ class BotDatabase:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._user_seen_cache: dict[int, tuple[float, str, str | None]] = {}
         self._banned_cache: dict[int, tuple[float, bool]] = {}
+        self._limit_cache: dict[int, tuple[float, int]] = {}
         self._settings_cache: dict[str, tuple[float, str]] = {}
         self._hidden_ranges_cache: tuple[float, set[str]] | None = None
         self._hidden_services_cache: tuple[float, set[str]] | None = None
@@ -360,11 +361,15 @@ class BotDatabase:
         return [dict(r) for r in rows]
 
     def get_user_number_limit(self, user_id: int) -> int:
+        now_m = time.monotonic()
+        cached = self._limit_cache.get(user_id)
+        if cached is not None and (now_m - cached[0]) < 60.0:
+            return cached[1]
         with self._connect() as conn:
             row = conn.execute("SELECT number_limit FROM users WHERE user_id = ?", (user_id,)).fetchone()
-        if not row or row["number_limit"] is None:
-            return 1
-        return max(1, min(15, int(row["number_limit"])))
+        val = 1 if (not row or row["number_limit"] is None) else max(1, min(15, int(row["number_limit"])))
+        self._limit_cache[user_id] = (now_m, val)
+        return val
 
     def set_user_number_limit(self, user_id: int, limit: int) -> bool:
         clamped = max(1, min(15, int(limit)))
@@ -373,6 +378,8 @@ class BotDatabase:
                 "UPDATE users SET number_limit = ? WHERE user_id = ?",
                 (clamped, user_id),
             )
+            if cur.rowcount > 0:
+                self._limit_cache[user_id] = (time.monotonic(), clamped)
             return cur.rowcount > 0
 
     def is_user_banned(self, user_id: int) -> bool:
@@ -944,6 +951,45 @@ class BotDatabase:
                     assigned_at = excluded.assigned_at
                 """,
                 (clean_num, country or range_code or "Unknown", user_id, now, now),
+            )
+
+    def save_mk_requests_batch(self, rows: list[tuple[int, int, str, str, str, str, str, int]]) -> None:
+        """Save multiple MK requests in a single DB transaction."""
+        if not rows:
+            return
+        now = int(time.time())
+        req_params: list[tuple[Any, ...]] = []
+        num_params: list[tuple[Any, ...]] = []
+        for req_id, uid, number, country, range_code, service_name, expires_at, card_msg_id in rows:
+            clean_num = number.strip().lstrip("+")
+            req_params.append((req_id, uid, clean_num, country or "Unknown", range_code, service_name, expires_at, card_msg_id, now))
+            num_params.append((clean_num, country or range_code or "Unknown", uid, now, now))
+        with self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO mk_requests (request_id, user_id, number, country, range_code, service_name, status, expires_at, card_message_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                ON CONFLICT(request_id) DO UPDATE SET
+                    status = 'pending',
+                    expires_at = excluded.expires_at,
+                    card_message_id = CASE
+                        WHEN excluded.card_message_id > 0 THEN excluded.card_message_id
+                        ELSE mk_requests.card_message_id
+                    END
+                """,
+                req_params,
+            )
+            conn.executemany(
+                """
+                INSERT INTO numbers (number, range_name, status, assigned_to, assigned_at, added_at)
+                VALUES (?, ?, 'assigned', ?, ?, ?)
+                ON CONFLICT(number) DO UPDATE SET
+                    range_name = excluded.range_name,
+                    status = 'assigned',
+                    assigned_to = excluded.assigned_to,
+                    assigned_at = excluded.assigned_at
+                """,
+                num_params,
             )
 
     def get_active_mk_requests(self) -> list[dict[str, Any]]:

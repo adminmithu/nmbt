@@ -342,6 +342,7 @@ class TelegramBotHandler:
         self.mk_api_base = os.getenv("MK_API_BASE_URL", "https://mknetworkbd.com/api/v3/public").strip().rstrip("/")
         self._user_state: dict[int, str] = {}
         self._user_service: dict[int, str] = {}
+        self._last_range: dict[int, str] = {}
         self._admin_hide_service: dict[int, str] = {}
         self._user_cc_removed: dict[int, bool] = {}
         self._last_num_action: dict[int, float] = {}
@@ -1945,10 +1946,13 @@ class TelegramBotHandler:
 
         if data == "change_same_range":
             await self.answer_callback(cb_id)
-            mk_req = self.db.get_latest_mk_request_for_user(user_id)
-            current = self.db.get_user_number(user_id)
-            rng = (mk_req.get("range_code") or mk_req.get("country")) if mk_req else (current["range_name"] if current else None)
-            svc = self._user_service.get(user_id) or (mk_req.get("service_name") if mk_req else None)
+            rng = self._last_range.get(user_id)
+            svc = self._user_service.get(user_id)
+            if not rng:
+                mk_req = self.db.get_latest_mk_request_for_user(user_id)
+                current = None if mk_req else self.db.get_user_number(user_id)
+                rng = (mk_req.get("range_code") or mk_req.get("country")) if mk_req else (current["range_name"] if current else None)
+                svc = svc or (mk_req.get("service_name") if mk_req else None)
             await self._assign_and_reply(
                 chat_id,
                 user_id,
@@ -2087,7 +2091,7 @@ class TelegramBotHandler:
         if self.mk.is_configured:
             user_limit = self.db.get_user_number_limit(user_id)
             if not is_admin:
-                rem = self._check_cooldown(user_id, seconds=4.0)
+                rem = self._check_cooldown(user_id, seconds=1.0)
                 if rem > 0:
                     await self.send_message(
                         chat_id,
@@ -2215,27 +2219,27 @@ class TelegramBotHandler:
                 card_msg_id = edit_message_id
             else:
                 if loading_msg_id:
-                    await self.edit_message_text(chat_id, loading_msg_id, "✅ <b>Number Ready</b>")
-                else:
-                    await self.send_message(
-                        chat_id,
-                        "✅ <b>Number Ready</b>",
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    _, sent_res = await asyncio.gather(
+                        self.edit_message_text(chat_id, loading_msg_id, "✅ <b>Number Ready</b>"),
+                        self.send_message(chat_id, card_text, reply_markup=card_markup),
                     )
-                sent_res = await self.send_message(chat_id, card_text, reply_markup=card_markup)
+                else:
+                    _, sent_res = await asyncio.gather(
+                        self.send_message(
+                            chat_id,
+                            "✅ <b>Number Ready</b>",
+                            reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        ),
+                        self.send_message(chat_id, card_text, reply_markup=card_markup),
+                    )
                 card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
 
-            for req_id, full_num, cty, exp in allocated:
-                self.db.save_mk_request(
-                    request_id=req_id,
-                    user_id=user_id,
-                    number=full_num,
-                    country=cty,
-                    range_code=target_range,
-                    service_name=svc,
-                    expires_at=exp,
-                    card_message_id=card_msg_id,
-                )
+            self._last_range[user_id] = target_range
+            batch_rows = [
+                (req_id, user_id, full_num, cty, target_range, svc, exp, card_msg_id)
+                for req_id, full_num, cty, exp in allocated
+            ]
+            asyncio.create_task(asyncio.to_thread(self.db.save_mk_requests_batch, batch_rows))
             return
 
         # Fallback to local DB pool if MK_API_KEY is not set
