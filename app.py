@@ -321,7 +321,12 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
                 prev_ranges = curr_ranges
 
             except MKNetworkError as exc:
-                if exc.status_code in (401, 403, 500, 503) and exc.status_code != last_api_error:
+                if exc.status_code >= 500:
+                    bot._mk_consecutive_failures += 1
+                    if bot._mk_consecutive_failures >= 2 and await bot.trigger_mk_failover(f"HTTP {exc.status_code}"):
+                        last_api_error = exc.status_code
+                        continue
+                if exc.status_code in (401, 403, 500, 502, 503, 504) and exc.status_code != last_api_error:
                     last_api_error = exc.status_code
                     if bot.admin_ids:
                         await bot._notify_admins(
@@ -330,6 +335,24 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
                         )
             except Exception as exc:
                 logger.warning("MK monitor loop error: %s", exc)
+        elif db.get_setting("api_failover_active", "0") == "1" and bot._is_failover_enabled():
+            # Probe MK periodically while in failover mode; auto-restore when MK recovers
+            try:
+                probe = await bot.mk.access_list(limit=10)
+                if bot._extract_items(probe):
+                    db.set_setting("api_mk_enabled", "on")
+                    db.set_setting("api_failover_active", "0")
+                    bot._mk_consecutive_failures = 0
+                    last_api_error = None
+                    if bot.admin_ids:
+                        await bot._notify_admins(
+                            "✅ <b>MK Network Back Online!</b>\n"
+                            "Auto-switched back from MiahSMS to <b>MK Network</b>."
+                        )
+            except MKNetworkError:
+                pass
+            except Exception as exc:
+                logger.debug("MK failover probe error: %s", exc)
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=120)
@@ -584,9 +607,7 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                     default_user_bdt = get_default_user_rate(rng_code, num)
                                 base_earn = db.get_effective_user_rate(rng_code, default_user_bdt)
                                 user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
-                                if not req_info.get("service_name") or req_info.get("service_name") == "Any Service":
-                                    pass
-                                else:
+                                if svc in ("", "Service", "Unknown") and req_info.get("service_name") and req_info.get("service_name") != "Any Service":
                                     payload["source"] = str(req_info["service_name"])
 
                             async def _send_user() -> None:

@@ -38,6 +38,7 @@ class _PgConnWrapper:
     def __init__(self, pool: Any) -> None:
         self._pool = pool
         self._conn = pool.getconn()
+        self._dirty = False
 
     def __enter__(self) -> "_PgConnWrapper":
         return self
@@ -45,8 +46,9 @@ class _PgConnWrapper:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         try:
             if exc_type is not None:
-                self._conn.rollback()
-            else:
+                if self._dirty:
+                    self._conn.rollback()
+            elif self._dirty:
                 self._conn.commit()
         finally:
             self._pool.putconn(self._conn)
@@ -73,14 +75,18 @@ class _PgConnWrapper:
         return s
 
     def execute(self, sql: str, params: tuple[Any, ...] | list[Any] = ()) -> Any:
+        if not sql.lstrip()[:6].upper().startswith("SELECT"):
+            self._dirty = True
         return self._conn.execute(self._translate_sql(sql), params)
 
     def executemany(self, sql: str, seq_of_params: list[tuple[Any, ...]]) -> Any:
+        self._dirty = True
         with self._conn.cursor() as cur:
             cur.executemany(self._translate_sql(sql), seq_of_params)
             return cur
 
     def executescript(self, sql: str) -> None:
+        self._dirty = True
         ddl = self._translate_ddl(sql)
         for stmt in ddl.split(";"):
             stmt_clean = stmt.strip()
@@ -101,8 +107,8 @@ class BotDatabase:
 
             self._pg_pool = ConnectionPool(
                 self.database_url,
-                min_size=1,
-                max_size=10,
+                min_size=2,
+                max_size=15,
                 kwargs={"row_factory": _hybrid_row_factory},
             )
         else:

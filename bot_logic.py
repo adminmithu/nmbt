@@ -367,6 +367,7 @@ class TelegramBotHandler:
         self._hot_ranges_cache: dict[str, tuple[float, set[str]]] = {}
         self._group_member_cache: dict[int, float] = {}
         self._mk_reserve_sem = asyncio.Semaphore(25)
+        self._mk_consecutive_failures: int = 0
         # Maps (admin_chat_id, forwarded_msg_id) -> target_user_id for direct replies
         self._relay_map: dict[tuple[int, int], int] = {}
 
@@ -626,10 +627,37 @@ class TelegramBotHandler:
         default_val = "on" if self.miahsms.is_configured else "off"
         return self.miahsms.is_configured and self.db.get_setting("api_miahsms_enabled", default_val) != "off"
 
+    def _is_failover_enabled(self) -> bool:
+        return (
+            self.mk.is_configured
+            and self.miahsms.is_configured
+            and self.db.get_setting("api_failover_enabled", "on") != "off"
+        )
+
+    async def trigger_mk_failover(self, reason: str = "502/Timeout") -> bool:
+        """Auto-switch from MK Network to MiahSMS when MK is down and alert admins."""
+        if not self._is_failover_enabled() or not self._is_mk_enabled():
+            return False
+        self.db.set_setting("api_mk_enabled", "off")
+        self.db.set_setting("api_miahsms_enabled", "on")
+        self.db.set_setting("api_failover_active", "1")
+        self._hot_ranges_cache.clear()
+        try:
+            await self.sync_miahsms_ranges()
+        except Exception:
+            pass
+        if self.admin_ids:
+            await self._notify_admins(
+                f"⚠️ <b>MK Down ({html.escape(reason)}) → Switched to MiahSMS</b>\n"
+                "Users will automatically receive numbers from <b>MiahSMS</b> until MK recovers."
+            )
+        return True
+
     def _admin_api_providers_keyboard(self) -> dict[str, Any]:
         mk_on = self._is_mk_enabled()
         iv_on = self._is_ivas_enabled()
         ms_on = self._is_miahsms_enabled()
+        fo_on = self._is_failover_enabled()
         mk_cfg = "" if self.mk.is_configured else " (No Key)"
         iv_cfg = "" if self.ivas.is_configured else " (No Key)"
         ms_cfg = "" if self.miahsms.is_configured else " (No Key)"
@@ -654,6 +682,13 @@ class TelegramBotHandler:
                         "text": f"IVAS SMS: {'ON' if iv_on else 'OFF'}{iv_cfg}",
                         "callback_data": "api_toggle:ivas",
                         "style": "success" if iv_on else "danger",
+                    }
+                ],
+                [
+                    {
+                        "text": f"Auto-Failover (MK↔MiahSMS): {'ON' if fo_on else 'OFF'}",
+                        "callback_data": "api_toggle:failover",
+                        "style": "success" if fo_on else "danger",
                     }
                 ],
                 [
@@ -1960,7 +1995,18 @@ class TelegramBotHandler:
                     return
                 new_val = "off" if self._is_mk_enabled() else "on"
                 self.db.set_setting("api_mk_enabled", new_val)
+                self.db.set_setting("api_failover_active", "0")
+                self._mk_consecutive_failures = 0
                 await self.answer_callback(cb_id, f"MK Network: {new_val.upper()}")
+            elif prov == "failover":
+                if not (self.mk.is_configured and self.miahsms.is_configured):
+                    await self.answer_callback(cb_id, "⚠️ Both MK_API_KEY and MIAHSMS_API_KEY are required!", show_alert=True)
+                    return
+                new_val = "off" if self._is_failover_enabled() else "on"
+                self.db.set_setting("api_failover_enabled", new_val)
+                if new_val == "off":
+                    self.db.set_setting("api_failover_active", "0")
+                await self.answer_callback(cb_id, f"Auto-Failover: {new_val.upper()}")
             elif prov == "miahsms":
                 if not self.miahsms.is_configured:
                     await self.answer_callback(cb_id, "⚠️ Set MIAHSMS_API_KEY in Render Environment first!", show_alert=True)
@@ -2476,6 +2522,32 @@ class TelegramBotHandler:
             success_items = [r for r in batch_results if isinstance(r, dict)]
             if not success_items:
                 first_err = next((r for r in batch_results if isinstance(r, MKNetworkError)), None)
+                if first_err and first_err.status_code >= 500:
+                    self._mk_consecutive_failures += 1
+                    if self._mk_consecutive_failures >= 2 and await self.trigger_mk_failover(f"HTTP {first_err.status_code}"):
+                        await self._assign_and_reply(
+                            chat_id,
+                            user_id,
+                            range_name=range_name,
+                            service_name=service_name,
+                            changed=changed,
+                            edit_message_id=loading_msg_id or edit_message_id,
+                        )
+                        return
+                    err_msg = (
+                        f"⚠️ MK Error ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
+                        if is_admin
+                        else "⚠️ No numbers available for this country right now. Please try another country."
+                    )
+                    if loading_msg_id:
+                        await self.edit_message_text(chat_id, loading_msg_id, err_msg)
+                    else:
+                        await self.send_message(
+                            chat_id,
+                            err_msg,
+                            reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        )
+                    return
                 err_msg = (
                     f"⚠️ MK Error ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
                     if (is_admin and first_err)
@@ -2490,6 +2562,7 @@ class TelegramBotHandler:
                         reply_markup=user_menu_keyboard(is_admin=is_admin),
                     )
                 return
+            self._mk_consecutive_failures = 0
 
             allocated: list[tuple[int, str, str, str]] = []
             for res in success_items:
