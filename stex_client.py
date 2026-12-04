@@ -42,7 +42,9 @@ class StexSMSClient:
         hdrs = {
             "mauthapi": self.api_key,
             "Accept": "application/json",
-            "User-Agent": "curl/8.5.0",
+            "Origin": "https://stexsms.com",
+            "Referer": "https://stexsms.com/",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         }
         if has_body:
             hdrs["Content-Type"] = "application/json"
