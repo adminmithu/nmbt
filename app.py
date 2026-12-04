@@ -21,6 +21,7 @@ from bot_logic import (
 )
 from db import BotDatabase
 from formatter import (
+    _infer_radar_service,
     extract_otp,
     format_otp_group_message,
     format_radar_feed_message,
@@ -761,32 +762,40 @@ async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
         if bot._is_stex_enabled():
             now_m = asyncio.get_running_loop().time()
             if (now_m - last_access_sync) >= 60.0:
-                try:
-                    await bot.sync_stex_ranges()
-                except Exception as exc:
-                    logger.warning("StexSMS liveaccess sync error: %s", exc)
                 last_access_sync = now_m
+                asyncio.create_task(bot.sync_stex_ranges())
 
-            # 1 & 2) Poll /success-otp and /console in parallel for instant delivery
-            succ_res, con_res = await asyncio.gather(
-                bot.stex.success_otp(),
-                bot.stex.console(),
-                return_exceptions=True,
-            )
+            # Only poll /success-otp when active Stex users exist; /console is cached 5s on Stex
+            active_reqs_sx = await asyncio.to_thread(db.get_active_mk_requests)
+            num_to_req: dict[str, dict[str, Any]] = {}
+            for r in active_reqs_sx:
+                if (r.get("provider") or "mk") == "stex":
+                    num_to_req[str(r["number"]).lstrip("+")] = r
 
+            if num_to_req:
+                succ_res, con_res = await asyncio.gather(
+                    bot.stex.success_otp(),
+                    bot.stex.console(),
+                    return_exceptions=True,
+                )
+            else:
+                succ_res = None
+                try:
+                    con_res = await bot.stex.console()
+                except Exception as exc:
+                    con_res = exc
+
+            had_timeout = False
             if isinstance(succ_res, BaseException):
                 if isinstance(succ_res, StexSMSError):
+                    if succ_res.status_code >= 500:
+                        had_timeout = True
                     logger.warning("StexSMS /success-otp error (%s): %s", succ_res.status_code, succ_res.message)
                 else:
                     logger.exception("Unexpected StexSMS /success-otp error: %s", succ_res)
-            else:
+            elif isinstance(succ_res, dict):
                 otps = (succ_res.get("data") or {}).get("otps") or []
                 if otps:
-                    active_reqs = await asyncio.to_thread(db.get_active_mk_requests)
-                    num_to_req: dict[str, dict[str, Any]] = {}
-                    for r in active_reqs:
-                        if (r.get("provider") or "mk") == "stex":
-                            num_to_req[str(r["number"]).lstrip("+")] = r
 
                     async def _deliver_stex_user(item: dict[str, Any]) -> None:
                         num = str(item.get("number") or "").strip().lstrip("+")
@@ -803,7 +812,8 @@ async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
                         owner_id = int(req_info["user_id"])
                         rng_code = str(req_info.get("range_code") or "")
                         country = str(req_info.get("country") or rng_code or "Unknown")
-                        svc = str(req_info.get("service_name") or "Service")
+                        svc_from_msg = _infer_radar_service({}, msg_txt)
+                        svc = svc_from_msg if svc_from_msg != "SMS" else str(item.get("sid") or req_info.get("service_name") or "Service")
                         final_otp = extract_otp(msg_txt)
                         rate_bdt, rate_usd = get_rate_for_number(rng_code, num)
                         global_pct_raw = db.get_setting("global_rate_pct", "off").strip().lower()
@@ -864,6 +874,8 @@ async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
 
             if isinstance(con_res, BaseException):
                 if isinstance(con_res, StexSMSError):
+                    if con_res.status_code >= 500:
+                        had_timeout = True
                     logger.warning("StexSMS /console error (%s): %s", con_res.status_code, con_res.message)
                 else:
                     logger.exception("Unexpected StexSMS /console error: %s", con_res)
@@ -925,7 +937,7 @@ async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
                     await asyncio.gather(*(_deliver_stex_hit(h) for h in hits), return_exceptions=True)
 
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+            await asyncio.wait_for(stop_event.wait(), timeout=12.0 if (bot._is_stex_enabled() and locals().get("had_timeout")) else 4.5)
         except asyncio.TimeoutError:
             pass
 

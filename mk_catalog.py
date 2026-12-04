@@ -75,7 +75,7 @@ def get_all_services(dynamic_rows: list[dict] | None = None) -> list[str]:
             svcs_raw = str(row.get("services") or "")
             for part in svcs_raw.split(","):
                 s = part.strip()
-                if not s or s.lower() in seen or s.lower() in ("all platforms", "all", "other", "-"):
+                if not s or s.lower() in seen or s.lower() in ("all platforms", "all", "other", "-") or (s.isdigit() and len(s) >= 6):
                     continue
                 seen.add(s.lower())
                 base.append(s)
@@ -313,7 +313,7 @@ _PREFIX_FLAGS: tuple[tuple[str, str], ...] = (
     ("971", "🇦🇪"), ("970", "🇵🇸"), ("968", "🇴🇲"), ("967", "🇾🇪"), ("966", "🇸🇦"),
     ("965", "🇰🇼"), ("964", "🇮🇶"), ("963", "🇸🇾"), ("962", "🇯🇴"), ("961", "🇱🇧"), ("960", "🇲🇻"),
     ("685", "🇼🇸"), ("679", "🇫🇯"), ("678", "🇻🇺"), ("677", "🇸🇧"), ("676", "🇹🇴"), ("675", "🇵🇬"), ("673", "🇧🇳"), ("670", "🇹🇱"),
-    ("598", "🇺🇾"), ("597", "🇸🇷"), ("595", "🇵🇾"), ("593", "🇪🇨"), ("592", "🇬🇾"), ("591", "🇧🇴"), ("509", "🇭🇹"),
+    ("598", "🇺🇾"), ("597", "🇸🇷"), ("595", "🇵🇾"), ("593", "🇪🇨"), ("592", "🇬🇾"), ("591", "🇧🇴"), ("509", "🇭🇹"), ("508", "🇵🇲"),
     ("507", "🇵🇦"), ("506", "🇨🇷"), ("505", "🇳🇮"), ("504", "🇭🇳"), ("503", "🇸🇻"),
     ("502", "🇬🇹"), ("501", "🇧🇿"), ("421", "🇸🇰"), ("420", "🇨🇿"),
     ("389", "🇲🇰"), ("387", "🇧🇦"), ("386", "🇸🇮"), ("385", "🇭🇷"), ("383", "🇽🇰"), ("382", "🇲🇪"), ("381", "🇷🇸"),
@@ -356,7 +356,7 @@ _PREFIX_COUNTRIES: dict[str, str] = {
     "971": "UAE", "970": "Palestine", "968": "Oman", "967": "Yemen", "966": "Saudi Arabia",
     "965": "Kuwait", "964": "Iraq", "963": "Syria", "962": "Jordan", "961": "Lebanon", "960": "Maldives",
     "685": "Samoa", "679": "Fiji", "678": "Vanuatu", "677": "Solomon Islands", "676": "Tonga", "675": "Papua New Guinea", "673": "Brunei", "670": "Timor-Leste",
-    "598": "Uruguay", "597": "Suriname", "595": "Paraguay", "593": "Ecuador", "592": "Guyana", "591": "Bolivia", "509": "Haiti",
+    "598": "Uruguay", "597": "Suriname", "595": "Paraguay", "593": "Ecuador", "592": "Guyana", "591": "Bolivia", "509": "Haiti", "508": "Saint Pierre",
     "507": "Panama", "506": "Costa Rica", "505": "Nicaragua", "504": "Honduras", "503": "El Salvador",
     "502": "Guatemala", "501": "Belize", "421": "Slovakia", "420": "Czechia",
     "389": "North Macedonia", "387": "Bosnia", "386": "Slovenia", "385": "Croatia", "383": "Kosovo", "382": "Montenegro", "381": "Serbia",

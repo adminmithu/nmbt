@@ -104,7 +104,7 @@ def detect_sms_language(message: str) -> str:
 def _esc(value: Any, default: str = "-") -> str:
     if value is None or value == "":
         return default
-    return html.escape(str(value))
+    return html.escape(str(value).replace("\x1b", ""))
 
 
 def mask_phone_number(number: str) -> str:
