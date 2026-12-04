@@ -395,7 +395,7 @@ class TelegramBotHandler:
             data = resp.json()
             if not data.get("ok"):
                 desc = str(data.get("description") or "").lower()
-                if "message is not modified" in desc or "message can't be edited" in desc:
+                if "message is not modified" in desc or "message can't be edited" in desc or "query is too old" in desc:
                     logger.debug("Telegram %s skipped: %s", method, data.get("description"))
                 else:
                     logger.error("Telegram %s failed: %s", method, data)
@@ -2244,37 +2244,27 @@ class TelegramBotHandler:
                     return
                 new_val = "off" if self._is_miahsms_enabled() else "on"
                 self.db.set_setting("api_miahsms_enabled", new_val)
+                await self.answer_callback(cb_id, f"MiahSMS: {new_val.upper()}")
                 if new_val == "on":
-                    cnt, info_msg = await self.sync_miahsms_ranges()
-                    await self.answer_callback(cb_id, f"MiahSMS ON ({info_msg})", show_alert=True)
-                else:
-                    await self.answer_callback(cb_id, "MiahSMS: OFF")
+                    asyncio.create_task(self.sync_miahsms_ranges())
             elif prov == "stex":
                 if not self.stex.is_configured:
                     await self.answer_callback(cb_id, "⚠️ Set STEX_API_KEY in Render Environment first!", show_alert=True)
                     return
                 new_val = "off" if self._is_stex_enabled() else "on"
                 self.db.set_setting("api_stex_enabled", new_val)
+                await self.answer_callback(cb_id, f"StexSMS: {new_val.upper()}")
                 if new_val == "on":
-                    cnt, info_msg = await self.sync_stex_ranges()
-                    await self.answer_callback(cb_id, f"StexSMS ON ({info_msg})", show_alert=True)
-                else:
-                    await self.answer_callback(cb_id, "StexSMS: OFF")
+                    asyncio.create_task(self.sync_stex_ranges())
             elif prov == "ivas":
                 if not self.ivas.is_configured:
                     await self.answer_callback(cb_id, "⚠️ Set IVAS_API_KEY in Render Environment first!", show_alert=True)
                     return
                 new_val = "off" if self._is_ivas_enabled() else "on"
                 self.db.set_setting("api_ivas_enabled", new_val)
+                await self.answer_callback(cb_id, f"IVAS SMS: {new_val.upper()}")
                 if new_val == "on":
-                    cnt, info_msg = await self.sync_ivas_numbers()
-                    await self.answer_callback(
-                        cb_id,
-                        f"IVAS ON ({info_msg})" if cnt else f"IVAS ON ({info_msg})",
-                        show_alert=True,
-                    )
-                else:
-                    await self.answer_callback(cb_id, "IVAS SMS: OFF")
+                    asyncio.create_task(self.sync_ivas_numbers())
             else:
                 await self.answer_callback(cb_id)
                 return
@@ -2292,27 +2282,24 @@ class TelegramBotHandler:
             return
 
         if data == "api_test:ivas" and self._is_admin(user_id):
+            await self.answer_callback(cb_id, "🔄 Syncing IVAS...")
             cnt, info_msg = await self.sync_ivas_numbers()
-            if cnt > 0:
-                await self.answer_callback(cb_id, f"✅ IVAS OK! {info_msg}", show_alert=True)
-            else:
-                await self.answer_callback(cb_id, f"❌ IVAS Error: {info_msg}", show_alert=True)
+            msg_out = f"✅ <b>IVAS OK!</b> {html.escape(info_msg)}" if cnt > 0 else f"❌ <b>IVAS Error:</b> {html.escape(info_msg)}"
+            await self.send_message(chat_id, msg_out)
             return
 
         if data == "api_test:miahsms" and self._is_admin(user_id):
+            await self.answer_callback(cb_id, "🔄 Syncing MiahSMS...")
             cnt, info_msg = await self.sync_miahsms_ranges()
-            if cnt > 0:
-                await self.answer_callback(cb_id, f"✅ MiahSMS OK! {info_msg}", show_alert=True)
-            else:
-                await self.answer_callback(cb_id, f"❌ MiahSMS Error: {info_msg}", show_alert=True)
+            msg_out = f"✅ <b>MiahSMS OK!</b> {html.escape(info_msg)}" if cnt > 0 else f"❌ <b>MiahSMS Error:</b> {html.escape(info_msg)}"
+            await self.send_message(chat_id, msg_out)
             return
 
         if data == "api_test:stex" and self._is_admin(user_id):
+            await self.answer_callback(cb_id, "🔄 Syncing StexSMS...")
             cnt, info_msg = await self.sync_stex_ranges()
-            if cnt > 0:
-                await self.answer_callback(cb_id, f"✅ StexSMS OK! {info_msg}", show_alert=True)
-            else:
-                await self.answer_callback(cb_id, f"❌ StexSMS Error: {info_msg}", show_alert=True)
+            msg_out = f"✅ <b>StexSMS OK!</b> {html.escape(info_msg)}" if cnt > 0 else f"❌ <b>StexSMS Error:</b> {html.escape(info_msg)}"
+            await self.send_message(chat_id, msg_out)
             return
 
         if data == "api_mk_url" and self._is_admin(user_id):
