@@ -72,12 +72,6 @@ def get_all_services(dynamic_rows: list[dict] | None = None) -> list[str]:
         for row in dynamic_rows:
             if not row.get("is_active", 1):
                 continue
-            if service_name and service_name != "All Platforms":
-                svcs_raw = str(row.get("services") or "All Platforms")
-                if "all" not in svcs_raw.lower():
-                    svcs_list = [s.strip().lower() for s in svcs_raw.split(",") if s.strip()]
-                    if service_name.lower() not in svcs_list:
-                        continue
             svcs_raw = str(row.get("services") or "")
             for part in svcs_raw.split(","):
                 s = part.strip()
