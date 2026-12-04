@@ -10,7 +10,7 @@ import httpx
 
 logger = logging.getLogger("mk-telegram-bot")
 
-DEFAULT_STEX_BASE_URL = "https://api.2os9.cloud/MXS47FLFX8U/tness/@public/api"
+DEFAULT_STEX_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX8U/tness/@public/api"
 
 
 class StexSMSError(Exception):
@@ -38,12 +38,15 @@ class StexSMSClient:
     def is_configured(self) -> bool:
         return bool(self.api_key and self.base_url)
 
-    def _headers(self) -> dict[str, str]:
-        return {
+    def _headers(self, has_body: bool = False) -> dict[str, str]:
+        hdrs = {
             "mauthapi": self.api_key,
             "Accept": "application/json",
-            "Content-Type": "application/json",
+            "User-Agent": "curl/8.5.0",
         }
+        if has_body:
+            hdrs["Content-Type"] = "application/json"
+        return hdrs
 
     async def _request(
         self,
@@ -55,16 +58,24 @@ class StexSMSClient:
         if not self.api_key:
             raise StexSMSError(401, "STEX_API_KEY is not configured")
         url = f"{self.base_url}/{path.lstrip('/')}"
-        try:
-            resp = await self.client.request(
-                method,
-                url,
-                headers=self._headers(),
-                json=json_body,
-                timeout=20.0,
-            )
-        except httpx.HTTPError as exc:
-            raise StexSMSError(503, f"Network error: {exc}") from exc
+        resp: httpx.Response | None = None
+        for attempt in range(2):
+            try:
+                resp = await self.client.request(
+                    method,
+                    url,
+                    headers=self._headers(has_body=json_body is not None),
+                    json=json_body,
+                    timeout=20.0,
+                )
+                break
+            except httpx.RemoteProtocolError as exc:
+                if attempt == 0:
+                    continue
+                raise StexSMSError(503, f"Network error: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise StexSMSError(503, f"Network error: {exc}") from exc
+        assert resp is not None
 
         try:
             data = resp.json()
