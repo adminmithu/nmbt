@@ -30,6 +30,77 @@ def extract_otp(message: str) -> str | None:
     return None
 
 
+_VIET_CHARS = set("ăâđêôơưĂÂĐÊÔƠƯáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ")
+_LATIN_LANG_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("FR", ("votre", "pour", "partager", "sécurité", "veuillez", "réinitialiser", "compte", "utiliser", "ne le", "jamais")),
+    ("ES", ("código", "codigo", "compartas", "nadie", "verificación", "seguridad", "cuenta", "ingresa", "válido", "para")),
+    ("PT", ("código", "codigo", "não", "compartilhe", "ninguém", "verificação", "segurança", "conta", "digite", "seu")),
+    ("IT", ("codice", "condividere", "nessuno", "verifica", "sicurezza", "inserisci", "tuo", "per")),
+    ("DE", ("bestätigungscode", "sicherheitscode", "nicht", "teilen", "ihr", "dein", "für", "konto")),
+    ("ID", ("kode", "verifikasi", "jangan", "berikan", "siapapun", "rahasia", "untuk", "akun", "masukkan", "anda")),
+    ("TR", ("doğrulama", "kodunuz", "kimseyle", "paylaşmayın", "şifre", "için", "güvenlik")),
+    ("NL", ("verificatiecode", "deel", "niemand", "beveiligingscode", "uw")),
+    ("PL", ("twój", "nikomu", "udostępniaj", "weryfikacyjny")),
+    ("SW", ("msimbo", "wako", "usimpe", "yeyote", "thibitisha")),
+)
+
+
+def detect_sms_language(message: str) -> str:
+    """Detect the language tag (e.g. EN, AR, FR, ES, RU, BN, VI) from the full SMS body."""
+    text = str(message or "").strip()
+    if not text:
+        return "EN"
+
+    for ch in text:
+        cp = ord(ch)
+        if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F:
+            if any(c in text for c in "پچژگ"):
+                return "FA"
+            if any(c in text for c in "ٹڈڑںےہ"):
+                return "UR"
+            return "AR"
+        if 0x0980 <= cp <= 0x09FF:
+            return "BN"
+        if 0x0900 <= cp <= 0x097F:
+            return "HI"
+        if 0x0400 <= cp <= 0x04FF:
+            if any(c in text.lower() for c in "єіїґ"):
+                return "UK"
+            return "RU"
+        if 0x4E00 <= cp <= 0x9FFF:
+            return "ZH"
+        if 0x3040 <= cp <= 0x30FF:
+            return "JA"
+        if 0xAC00 <= cp <= 0xD7AF:
+            return "KO"
+        if 0x0E00 <= cp <= 0x0E7F:
+            return "TH"
+        if 0x0370 <= cp <= 0x03FF:
+            return "EL"
+        if 0x0590 <= cp <= 0x05FF:
+            return "HE"
+        if 0x1200 <= cp <= 0x137F:
+            return "AM"
+        if 0x1000 <= cp <= 0x109F:
+            return "MY"
+        if 0x1780 <= cp <= 0x17FF:
+            return "KM"
+
+    if sum(1 for c in text if c in _VIET_CHARS) >= 2:
+        return "VI"
+
+    low = text.lower()
+    words = set(re.findall(r"[a-zA-ZÀ-ÿ]+", low))
+    best_lang = "EN"
+    best_hits = 0
+    for lang, kws in _LATIN_LANG_KEYWORDS:
+        hits = sum(1 for kw in kws if (kw in words if " " not in kw else kw in low))
+        if hits > best_hits:
+            best_hits = hits
+            best_lang = lang
+    return best_lang if best_hits >= 2 else "EN"
+
+
 def _esc(value: Any, default: str = "-") -> str:
     if value is None or value == "":
         return default
@@ -57,6 +128,7 @@ def format_otp_group_message(payload: dict[str, Any]) -> tuple[str, str | None]:
 
     masked = mask_phone_number(number)
     flag, country_disp = format_country_with_flag(range_name, number)
+    lang_tag = detect_sms_language(raw_msg)
     otp_display = f"<code>{_esc(otp)}</code>" if otp else "<i>See message</i>"
 
     text = "\n".join([
@@ -65,7 +137,7 @@ def format_otp_group_message(payload: dict[str, Any]) -> tuple[str, str | None]:
         "╚══════════════════════╝",
         "",
         f"📞 {flag} <code>{_esc(masked)}</code>",
-        "💬 <b>Language:</b> #EN",
+        f"💬 <b>Language:</b> #{lang_tag}",
         f"🌍 <b>Country:</b> {_esc(country_disp)}",
         f"🔐 <b>OTP:</b> {otp_display}",
         "",
@@ -162,6 +234,7 @@ def format_radar_feed_message(
     demo_otp = extract_otp(demo_sms.replace("[DEMO]", "", 1).strip())
     masked_num = mask_phone_number(num) if any(ch.isdigit() for ch in num) else num
     flag, country_disp = format_country_with_flag(country, num or rng)
+    lang_tag = detect_sms_language(demo_sms)
 
     text = "\n".join([
         "╔══════════════════════╗",
@@ -169,7 +242,7 @@ def format_radar_feed_message(
         "╚══════════════════════╝",
         "",
         f"📞 {flag} <code>{_esc(masked_num)}</code>",
-        "💬 <b>Language:</b> #EN",
+        f"💬 <b>Language:</b> #{lang_tag}",
         f"🌍 <b>Country:</b> {_esc(country_disp)}",
         f"📩 <b>SMS:</b>\n<pre>{_esc(demo_sms)}</pre>",
         "──────────────────────",

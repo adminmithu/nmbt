@@ -282,6 +282,7 @@ def admin_panel_keyboard(
     maintenance_on: bool = False,
     otp_group_on: bool = True,
     radar_feed_on: bool = True,
+    hot_post_on: bool = True,
 ) -> dict[str, Any]:
     maint_btn = (
         {"text": "Maintenance: ON", "style": "danger"}
@@ -297,6 +298,11 @@ def admin_panel_keyboard(
         {"text": "Radar Feed: ON", "style": "success"}
         if radar_feed_on
         else {"text": "Radar Feed: OFF", "style": "danger"}
+    )
+    hot_btn = (
+        {"text": "Hot Post: ON", "style": "success"}
+        if hot_post_on
+        else {"text": "Hot Post: OFF", "style": "danger"}
     )
     return {
         "keyboard": [
@@ -316,7 +322,7 @@ def admin_panel_keyboard(
             [{"text": "Hide / Show", "style": "primary"}, {"text": "Delete Range", "style": "danger"}],
             [{"text": "Backup DB", "style": "primary"}, {"text": "Full Report", "style": "primary"}],
             [{"text": "Reset Used", "style": "danger"}, {"text": "Clear Available", "style": "danger"}],
-            [group_btn, radar_btn],
+            [group_btn, radar_btn, hot_btn],
             [maint_btn, {"text": "Restart Bot", "style": "danger"}],
             [{"text": "Back to Menu", "style": "danger"}],
         ],
@@ -616,6 +622,9 @@ class TelegramBotHandler:
     def _is_radar_feed_enabled(self) -> bool:
         return self.db.get_setting("radar_group_enabled", "on") != "off"
 
+    def _is_hot_post_enabled(self) -> bool:
+        return self.db.get_setting("hot_post_enabled", "on") != "off"
+
     def _is_mk_enabled(self) -> bool:
         return self.mk.is_configured and self.db.get_setting("api_mk_enabled", "on") != "off"
 
@@ -841,7 +850,80 @@ class TelegramBotHandler:
             self._is_maintenance(),
             self._is_otp_group_enabled(),
             self._is_radar_feed_enabled(),
+            self._is_hot_post_enabled(),
         )
+
+    def build_hot_countries_card(self) -> tuple[str, dict[str, Any] | None] | None:
+        """Build a single combined 'HOT COUNTRIES NOW' card grouped by service with flags & ranges."""
+        svc_emojis = {
+            "facebook": "📘",
+            "instagram": "📸",
+            "whatsapp": "💬",
+            "telegram": "✈️",
+            "tiktok": "🎵",
+            "discord": "🎮",
+            "google": "🔍",
+            "gmail": "🔍",
+            "imo": "📞",
+            "paypal": "💳",
+            "twitter": "🐦",
+            "linkedin": "💼",
+            "viber": "🟣",
+        }
+        dyn_rows = self.db.get_dynamic_ranges()
+        country_to_range: dict[str, str] = {}
+        for dr in dyn_rows:
+            if dr.get("is_active"):
+                cty_key = str(dr.get("country") or "").strip().lower()
+                rng_val = str(dr.get("range_code") or "").strip()
+                if cty_key and rng_val and cty_key not in country_to_range:
+                    country_to_range[cty_key] = rng_val
+
+        traffic = self.db.get_live_traffic(minutes=30)
+        services = traffic.get("services") or []
+        blocks: list[str] = []
+
+        for svc_entry in services[:6]:
+            src = str(svc_entry.get("source") or "Service").strip()
+            top_ranges = svc_entry.get("top_ranges") or []
+            if not top_ranges:
+                continue
+            emoji = svc_emojis.get(src.lower(), "✨")
+            lines = [f"{emoji} <b>{html.escape(src)}</b>"]
+            for r in top_ranges[:3]:
+                rname = str(r.get("range_name") or "Unknown").strip()
+                cnt = int(r.get("sms_count") or 0)
+                rng_code = country_to_range.get(rname.lower(), "")
+                if not rng_code:
+                    cat = find_country_by_label(rname, dynamic_rows=dyn_rows)
+                    rng_code = cat.range_code if cat else ""
+                flag, c_disp = format_country_with_flag(rname, rng_code or rname)
+                rng_part = f" (<code>{html.escape(rng_code)}</code>)" if rng_code else ""
+                lines.append(f"• {flag} {html.escape(c_disp)}{rng_part} — <b>{cnt} OTP</b>")
+            blocks.append("\n".join(lines))
+
+        if not blocks:
+            return None
+
+        text = "\n".join([
+            "╔══════════════════════╗",
+            "  🔥 <b>HOT COUNTRIES NOW</b>",
+            "╚══════════════════════╝",
+            "<i>⚡ Live OTP traffic (Last 30 min)</i>",
+            "",
+            "\n\n".join(blocks),
+            "",
+            "──────────────────────",
+            "👇 <i>Tap below to grab a fresh number!</i>",
+        ])
+        markup: dict[str, Any] | None = None
+        if self.bot_username:
+            markup = {
+                "inline_keyboard": [[
+                    {"text": "📞 Get Number", "url": f"https://t.me/{self.bot_username}", "style": "success"}
+                ]]
+            }
+        return text, markup
 
     async def _notify_admins(
         self,
@@ -1888,6 +1970,16 @@ class TelegramBotHandler:
             await self.send_message(
                 chat_id,
                 f"📡 Live Radar Feed to OTP Group is now <b>{new_val.upper()}</b>.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        if text in ("Hot Post: ON", "Hot Post: OFF") and is_admin:
+            new_val = "off" if self._is_hot_post_enabled() else "on"
+            self.db.set_setting("hot_post_enabled", new_val)
+            await self.send_message(
+                chat_id,
+                f"🔥 Auto 30-min Hot Countries Post is now <b>{new_val.upper()}</b>.",
                 reply_markup=self._admin_kb(),
             )
             return

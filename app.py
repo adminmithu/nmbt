@@ -671,6 +671,45 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
             pass
 
 
+async def _hot_post_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
+    """Every 30 minutes, post one combined 'HOT COUNTRIES NOW' card to the OTP Group."""
+    thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
+    try:
+        await asyncio.wait_for(stop_event.wait(), timeout=90)
+        return
+    except asyncio.TimeoutError:
+        pass
+
+    while not stop_event.is_set():
+        if TELEGRAM_LOG_CHAT_ID and bot._is_hot_post_enabled():
+            try:
+                card = await asyncio.to_thread(bot.build_hot_countries_card)
+                if card:
+                    text, markup = card
+                    prev_id = db.get_setting("last_hot_post_msg_id", "").strip()
+                    if prev_id.isdigit():
+                        await bot.tg_call(
+                            "deleteMessage",
+                            {"chat_id": TELEGRAM_LOG_CHAT_ID, "message_id": int(prev_id)},
+                        )
+                    res = await bot.send_message(
+                        TELEGRAM_LOG_CHAT_ID,
+                        text,
+                        reply_markup=markup,
+                        message_thread_id=thread_id,
+                    )
+                    new_id = (res or {}).get("result", {}).get("message_id")
+                    if new_id:
+                        db.set_setting("last_hot_post_msg_id", str(new_id))
+            except Exception as exc:
+                logger.warning("Hot post loop error: %s", exc)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=1800)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if not TELEGRAM_BOT_TOKEN:
@@ -724,16 +763,17 @@ async def lifespan(app: FastAPI):
         daily_report_task = asyncio.create_task(_supervise("daily_midnight_report", lambda: _daily_midnight_report_loop(bot, stop_event)))
         ivas_task = asyncio.create_task(_supervise("ivas_sync", lambda: _ivas_sync_loop(bot, stop_event)))
         miahsms_task = asyncio.create_task(_supervise("miahsms_console", lambda: _miahsms_console_loop(bot, stop_event)))
-        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task):
+        hot_post_task = asyncio.create_task(_supervise("hot_post", lambda: _hot_post_loop(bot, stop_event)))
+        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, hot_post_task):
             task.add_done_callback(_on_task_done)
 
         try:
             yield
         finally:
             stop_event.set()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, hot_post_task):
                 task.cancel()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, hot_post_task):
                 try:
                     await task
                 except asyncio.CancelledError:
