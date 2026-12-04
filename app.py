@@ -554,18 +554,45 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                     since_id = init_max
                     asyncio.create_task(asyncio.to_thread(db.set_setting, "miahsms_last_id", str(since_id)))
                 else:
-                    res = await bot.miahsms.live_console(since=since_id, limit=100)
+                    # Fetch live-console and (when users are waiting) success-otp-info in parallel
+                    active_reqs = await asyncio.to_thread(db.get_active_mk_requests)
+                    num_to_req: dict[str, dict[str, Any]] = {}
+                    for r in active_reqs:
+                        if (r.get("provider") or "mk") == "miahsms":
+                            num_to_req[str(r["number"]).lstrip("+")] = r
+
+                    if num_to_req:
+                        res, succ_res = await asyncio.gather(
+                            bot.miahsms.live_console(since=since_id, limit=100),
+                            bot.miahsms.success_otp_info(),
+                            return_exceptions=True,
+                        )
+                    else:
+                        res = await bot.miahsms.live_console(since=since_id, limit=100)
+                        succ_res = None
+
+                    if isinstance(res, BaseException):
+                        raise res
+
                     data = res.get("data") or {}
                     max_id = int(data.get("max_id") or since_id)
-                    otps = data.get("otps") or []
+                    otps = list(data.get("otps") or [])
+
+                    if isinstance(succ_res, dict):
+                        succ_otps = ((succ_res.get("data") or {}).get("otps")) or []
+                        for s_it in succ_otps:
+                            s_num = str(s_it.get("number") or "").strip().lstrip("+")
+                            if s_num in num_to_req:
+                                otps.append({
+                                    "number": s_num,
+                                    "otp": s_it.get("otp") or "",
+                                    "platform": s_it.get("platform") or "Service",
+                                    "message": s_it.get("sms") or "",
+                                    "range": num_to_req[s_num].get("range_code") or "",
+                                    "country": num_to_req[s_num].get("country") or "Unknown",
+                                })
 
                     if otps:
-                        active_reqs = await asyncio.to_thread(db.get_active_mk_requests)
-                        num_to_req: dict[str, dict[str, Any]] = {}
-                        for r in active_reqs:
-                            if (r.get("provider") or "mk") == "miahsms":
-                                num_to_req[str(r["number"]).lstrip("+")] = r
-
                         async def _process_item(item: dict[str, Any]) -> None:
                             if item.get("hidden"):
                                 return
@@ -578,8 +605,8 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                             if not num or (not otp_code and not msg_txt):
                                 return
 
-                            otp_id = str(item.get("otp_id") or item.get("id") or f"{num}:{otp_code}:{msg_txt[:30]}")
-                            seen_key = f"miahsms:{otp_id}"
+                            final_otp = otp_code or extract_otp(msg_txt)
+                            seen_key = f"ms_otp:{num}:{final_otp or msg_txt[:40]}"
                             if seen_key in seen_local:
                                 return
                             seen_local[seen_key] = None
@@ -591,7 +618,6 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
 
                             rng_code = str(item.get("range") or "").strip()
                             country = str(item.get("country") or rng_code or "Unknown").strip()
-                            final_otp = otp_code or extract_otp(msg_txt)
                             payload = {
                                 "source": svc,
                                 "number": num,
