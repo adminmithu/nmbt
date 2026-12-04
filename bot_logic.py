@@ -30,6 +30,7 @@ from mk_catalog import (
 from ivas_client import IVASClient, IVASError
 from miahsms_client import MiahSMSClient, MiahSMSError
 from mk_client import MKNetworkClient, MKNetworkError
+from stex_client import StexSMSClient, StexSMSError
 
 logger = logging.getLogger("mk-telegram-bot")
 
@@ -119,6 +120,8 @@ def service_countries_keyboard(
     hot_ranges: set[str] | None = None,
     dynamic_rows: list[dict[str, Any]] | None = None,
     include_mk: bool = True,
+    include_miahsms: bool = False,
+    include_stex: bool = False,
 ) -> dict[str, Any]:
     hidden = hidden_ranges or set()
     hot = hot_ranges or set()
@@ -128,6 +131,8 @@ def service_countries_keyboard(
             dynamic_rows=dynamic_rows,
             include_mk=include_mk,
             include_voltx=False,
+            include_miahsms=include_miahsms,
+            include_stex=include_stex,
         )
         if c.range_code not in hidden
     ]
@@ -349,6 +354,7 @@ class TelegramBotHandler:
             self.mk.set_base_url(saved_mk_url)
         self.ivas = IVASClient(client)
         self.miahsms = MiahSMSClient(client)
+        self.stex = StexSMSClient(client)
         self.token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.admin_ids = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
         self.support_contact = os.getenv("SUPPORT_CONTACT", "@YourSupportUsername").strip()
@@ -639,6 +645,10 @@ class TelegramBotHandler:
         default_val = "on" if self.miahsms.is_configured else "off"
         return self.miahsms.is_configured and self.db.get_setting("api_miahsms_enabled", default_val) != "off"
 
+    def _is_stex_enabled(self) -> bool:
+        default_val = "on" if self.stex.is_configured else "off"
+        return self.stex.is_configured and self.db.get_setting("api_stex_enabled", default_val) != "off"
+
     def _is_failover_enabled(self) -> bool:
         return (
             self.mk.is_configured
@@ -691,10 +701,12 @@ class TelegramBotHandler:
         mk_on = self._is_mk_enabled()
         iv_on = self._is_ivas_enabled()
         ms_on = self._is_miahsms_enabled()
+        sx_on = self._is_stex_enabled()
         fo_on = self._is_failover_enabled()
         mk_cfg = "" if self.mk.is_configured else " (No Key)"
         iv_cfg = "" if self.ivas.is_configured else " (No Key)"
         ms_cfg = "" if self.miahsms.is_configured else " (No Key)"
+        sx_cfg = "" if self.stex.is_configured else " (No Key)"
         return {
             "inline_keyboard": [
                 [
@@ -714,7 +726,12 @@ class TelegramBotHandler:
                         "text": f"MiahSMS: {'ON' if ms_on else 'OFF'}{ms_cfg}",
                         "callback_data": "api_toggle:miahsms",
                         "style": "success" if ms_on else "danger",
-                    }
+                    },
+                    {
+                        "text": f"StexSMS: {'ON' if sx_on else 'OFF'}{sx_cfg}",
+                        "callback_data": "api_toggle:stex",
+                        "style": "success" if sx_on else "danger",
+                    },
                 ],
                 [
                     {
@@ -737,6 +754,11 @@ class TelegramBotHandler:
                         "style": "primary",
                     },
                     {
+                        "text": "🔄 Sync StexSMS",
+                        "callback_data": "api_test:stex",
+                        "style": "primary",
+                    },
+                    {
                         "text": "🔄 Sync IVAS",
                         "callback_data": "api_test:ivas",
                         "style": "primary",
@@ -744,6 +766,53 @@ class TelegramBotHandler:
                 ],
             ]
         }
+
+    async def sync_stex_ranges(self) -> tuple[int, str]:
+        """Pull live services & ranges from StexSMS /liveaccess into dynamic_ranges."""
+        if not self.stex.is_configured:
+            return 0, "STEX_API_KEY not set"
+        try:
+            acc = await self.stex.live_access()
+        except StexSMSError as exc:
+            return 0, f"{exc.status_code}: {exc.message}"
+
+        services = (acc.get("data") or {}).get("services") or acc.get("services") or []
+        hot_ranges: set[str] = set()
+        try:
+            con = await self.stex.console()
+            for row in (con.get("data") or {}).get("hits") or []:
+                rng_c = str(row.get("range") or "").strip().upper()
+                if rng_c:
+                    hot_ranges.add(rng_c)
+        except StexSMSError:
+            pass
+
+        by_range: dict[str, set[str]] = {}
+        for svc_obj in services:
+            sid = str(svc_obj.get("sid") or "").strip()
+            if not sid:
+                continue
+            for raw_rng in svc_obj.get("ranges") or []:
+                rng = str(raw_rng or "").strip().upper()
+                if rng:
+                    by_range.setdefault(rng, set()).add(sid)
+
+        if not by_range:
+            return 0, "No live ranges returned"
+
+        items: list[dict[str, Any]] = []
+        for rng, svcs in by_range.items():
+            clean_digits = "".join(ch for ch in rng if ch.isdigit())
+            _, disp = format_country_with_flag("", clean_digits or rng)
+            items.append({
+                "range": f"SX:{rng}",
+                "country": f"{disp} 💠",
+                "services": sorted(svcs),
+                "health": "excellent" if rng in hot_ranges else "good",
+            })
+
+        self.db.sync_mk_ranges(items, prefix="SX:")
+        return len(items), f"synced {len(items)} ranges"
 
     async def sync_miahsms_ranges(self) -> tuple[int, str]:
         """Pull live services & ranges from MiahSMS /api/liveaccess into dynamic_ranges."""
@@ -792,13 +861,13 @@ class TelegramBotHandler:
                 _, disp = format_country_with_flag("", clean_digits or rng)
                 country = disp
             items.append({
-                "range": rng,
+                "range": f"MS:{rng}",
                 "country": country,
                 "services": sorted(svcs),
                 "health": "excellent" if rng in hot_ranges else "good",
             })
 
-        self.db.sync_mk_ranges(items)
+        self.db.sync_mk_ranges(items, prefix="MS:")
         return len(items), f"synced {len(items)} ranges"
 
     async def sync_ivas_numbers(self) -> tuple[int, str]:
@@ -1479,15 +1548,27 @@ class TelegramBotHandler:
         if state == "choosing_service":
             hidden_services = self.db.get_hidden_services()
             dyn_rows = self.db.get_dynamic_ranges()
-            if not dyn_rows and self._is_miahsms_enabled() and not self._is_mk_enabled():
-                await self.sync_miahsms_ranges()
+            sync_tasks: list[Any] = []
+            if self._is_miahsms_enabled() and not any(str(r["range_code"]).startswith("MS:") for r in dyn_rows):
+                sync_tasks.append(self.sync_miahsms_ranges())
+            if self._is_stex_enabled() and not any(str(r["range_code"]).startswith("SX:") for r in dyn_rows):
+                sync_tasks.append(self.sync_stex_ranges())
+            if sync_tasks:
+                await asyncio.gather(*sync_tasks, return_exceptions=True)
                 dyn_rows = self.db.get_dynamic_ranges()
-            inc_mk = self._is_mk_enabled() or self._is_miahsms_enabled()
+            inc_mk = self._is_mk_enabled()
+            inc_ms = self._is_miahsms_enabled()
+            inc_sx = self._is_stex_enabled()
             if text in get_all_services(dyn_rows) and text not in hidden_services:
                 hidden_ranges = self.db.get_hidden_ranges()
                 visible = [
                     c for c in get_countries_for_service(
-                        text, dynamic_rows=dyn_rows, include_mk=inc_mk, include_voltx=False
+                        text,
+                        dynamic_rows=dyn_rows,
+                        include_mk=inc_mk,
+                        include_voltx=False,
+                        include_miahsms=inc_ms,
+                        include_stex=inc_sx,
                     )
                     if c.range_code not in hidden_ranges
                 ]
@@ -1536,6 +1617,8 @@ class TelegramBotHandler:
                     reply_markup=service_countries_keyboard(
                         text, hidden_ranges, hot_ranges, dyn_rows,
                         include_mk=inc_mk,
+                        include_miahsms=inc_ms,
+                        include_stex=inc_sx,
                     ),
                 )
                 return
@@ -1571,7 +1654,9 @@ class TelegramBotHandler:
                 "⚠️ That country is unavailable or hidden. Please choose from the buttons below:",
                 reply_markup=service_countries_keyboard(
                     svc, hidden_ranges, dynamic_rows=dyn_rows,
-                    include_mk=self._is_mk_enabled() or self._is_miahsms_enabled(),
+                    include_mk=self._is_mk_enabled(),
+                    include_miahsms=self._is_miahsms_enabled(),
+                    include_stex=self._is_stex_enabled(),
                 ),
             )
             return
@@ -1588,8 +1673,13 @@ class TelegramBotHandler:
         if text in ("𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "Get Number", "/number"):
             hidden_services = self.db.get_hidden_services()
             dyn_rows = self.db.get_dynamic_ranges()
-            if not dyn_rows and self._is_miahsms_enabled() and not self._is_mk_enabled():
-                await self.sync_miahsms_ranges()
+            sync_tasks_gn: list[Any] = []
+            if self._is_miahsms_enabled() and not any(str(r["range_code"]).startswith("MS:") for r in dyn_rows):
+                sync_tasks_gn.append(self.sync_miahsms_ranges())
+            if self._is_stex_enabled() and not any(str(r["range_code"]).startswith("SX:") for r in dyn_rows):
+                sync_tasks_gn.append(self.sync_stex_ranges())
+            if sync_tasks_gn:
+                await asyncio.gather(*sync_tasks_gn, return_exceptions=True)
                 dyn_rows = self.db.get_dynamic_ranges()
             self._user_state[user_id] = "choosing_service"
             notice = self._get_bot_notice()
@@ -2154,6 +2244,17 @@ class TelegramBotHandler:
                     await self.answer_callback(cb_id, f"MiahSMS ON ({info_msg})", show_alert=True)
                 else:
                     await self.answer_callback(cb_id, "MiahSMS: OFF")
+            elif prov == "stex":
+                if not self.stex.is_configured:
+                    await self.answer_callback(cb_id, "⚠️ Set STEX_API_KEY in Render Environment first!", show_alert=True)
+                    return
+                new_val = "off" if self._is_stex_enabled() else "on"
+                self.db.set_setting("api_stex_enabled", new_val)
+                if new_val == "on":
+                    cnt, info_msg = await self.sync_stex_ranges()
+                    await self.answer_callback(cb_id, f"StexSMS ON ({info_msg})", show_alert=True)
+                else:
+                    await self.answer_callback(cb_id, "StexSMS: OFF")
             elif prov == "ivas":
                 if not self.ivas.is_configured:
                     await self.answer_callback(cb_id, "⚠️ Set IVAS_API_KEY in Render Environment first!", show_alert=True)
@@ -2199,6 +2300,14 @@ class TelegramBotHandler:
                 await self.answer_callback(cb_id, f"✅ MiahSMS OK! {info_msg}", show_alert=True)
             else:
                 await self.answer_callback(cb_id, f"❌ MiahSMS Error: {info_msg}", show_alert=True)
+            return
+
+        if data == "api_test:stex" and self._is_admin(user_id):
+            cnt, info_msg = await self.sync_stex_ranges()
+            if cnt > 0:
+                await self.answer_callback(cb_id, f"✅ StexSMS OK! {info_msg}", show_alert=True)
+            else:
+                await self.answer_callback(cb_id, f"❌ StexSMS Error: {info_msg}", show_alert=True)
             return
 
         if data == "api_mk_url" and self._is_admin(user_id):
@@ -2626,6 +2735,40 @@ class TelegramBotHandler:
             pass
         return None
 
+    async def _pick_stex_range(self, range_hint: str | None, service_name: str | None) -> str | None:
+        """Resolve a StexSMS range code from hint, dynamic_ranges, or /liveaccess."""
+        if range_hint:
+            cleaned = range_hint.strip()
+            if sum(ch.isdigit() for ch in cleaned) >= 4:
+                return cleaned.upper()
+            dyn = self.db.get_dynamic_ranges()
+            cat = find_country_by_label(cleaned, dynamic_rows=dyn)
+            if cat and cat.range_code:
+                return cat.range_code.strip().upper()
+            for row in dyn:
+                if row.get("is_active") and cleaned.lower() in str(row.get("country") or "").lower():
+                    return str(row["range_code"]).strip().upper()
+
+        svc_q = (service_name or "").strip().lower()
+        for row in self.db.get_dynamic_ranges():
+            if not row.get("is_active"):
+                continue
+            svcs = str(row.get("services") or "").lower()
+            if not svc_q or svc_q in ("any service", "all platforms") or svc_q in svcs:
+                return str(row["range_code"]).strip().upper()
+
+        try:
+            acc = await self.stex.live_access()
+            for svc_obj in (acc.get("data") or {}).get("services") or acc.get("services") or []:
+                sid = str(svc_obj.get("sid") or "").strip().lower()
+                if not svc_q or svc_q in ("any service", "all platforms") or svc_q == sid:
+                    ranges = svc_obj.get("ranges") or []
+                    if ranges:
+                        return str(ranges[0]).strip().upper()
+        except StexSMSError:
+            pass
+        return None
+
     async def _assign_and_reply(
         self,
         chat_id: int,
@@ -2637,8 +2780,16 @@ class TelegramBotHandler:
     ) -> None:
         is_admin = self._is_admin(user_id)
         svc = service_name or self._user_service.get(user_id) or "Any Service"
+        forced_provider: str | None = None
+        if range_name:
+            if range_name.startswith("SX:"):
+                forced_provider = "stex"
+                range_name = range_name[3:]
+            elif range_name.startswith("MS:"):
+                forced_provider = "miahsms"
+                range_name = range_name[3:]
 
-        if self._is_mk_enabled():
+        if self._is_mk_enabled() and forced_provider is None:
             user_limit = self.db.get_user_number_limit(user_id)
             if not is_admin:
                 rem = self._check_cooldown(user_id, seconds=1.0)
@@ -2826,7 +2977,7 @@ class TelegramBotHandler:
             asyncio.create_task(asyncio.to_thread(self.db.save_mk_requests_batch, batch_rows))
             return
 
-        if self._is_miahsms_enabled():
+        if self._is_miahsms_enabled() and forced_provider in (None, "miahsms"):
             user_limit = self.db.get_user_number_limit(user_id)
             if not is_admin:
                 rem = self._check_cooldown(user_id, seconds=1.0)
@@ -2976,10 +3127,168 @@ class TelegramBotHandler:
                     )
                 card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
 
-            self._last_range[user_id] = target_range
+            self._last_range[user_id] = f"MS:{target_range}"
             batch_rows = [
                 (req_id, user_id, full_num, cty, target_range, svc, exp, card_msg_id, "miahsms")
                 for req_id, full_num, cty, exp in allocated_ms
+            ]
+            asyncio.create_task(asyncio.to_thread(self.db.save_mk_requests_batch, batch_rows))
+            return
+
+        if self._is_stex_enabled() and forced_provider in (None, "stex"):
+            user_limit = self.db.get_user_number_limit(user_id)
+            if not is_admin:
+                rem = self._check_cooldown(user_id, seconds=1.0)
+                if rem > 0:
+                    await self.send_message(
+                        chat_id,
+                        f"⏳ Please wait <b>{int(rem) + 1}s</b> before requesting another number.",
+                    )
+                    return
+
+            if not changed and range_name is None and service_name is None:
+                existing = self.db.get_latest_mk_request_for_user(user_id)
+                if existing:
+                    cc_removed = self._user_cc_removed.get(user_id, False)
+                    _, c_disp = format_country_with_flag(existing["country"], existing["number"])
+                    await self.send_message(
+                        chat_id,
+                        (
+                            f"📱 <b>Service:</b> {html.escape(svc)}\n"
+                            f"🌍 <b>Country:</b> {html.escape(c_disp)}\n"
+                            "⏰ <b>Number validity:</b> 15 minutes. All OTPs received within 15 minutes "
+                            "will be sent to your inbox.\n\n"
+                            "<b>ACTIVE NUMBER</b>"
+                        ),
+                        reply_markup=number_card_inline_keyboard(
+                            service_name=svc,
+                            numbers=[existing["number"]],
+                            cc_removed=cc_removed,
+                            otp_group_url=self.otp_group_url,
+                            country=existing["country"],
+                        ),
+                    )
+                    return
+
+            loading_task_sx: asyncio.Task[dict[str, Any] | None] | None = None
+            if not edit_message_id:
+                loading_task_sx = asyncio.create_task(
+                    self.send_message(
+                        chat_id,
+                        "⏳ <b>Getting your number...</b>",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
+                )
+
+            target_range = await self._pick_stex_range(range_name, svc)
+            loading_msg_id = None
+            if not target_range:
+                if loading_task_sx:
+                    loading_res = await loading_task_sx
+                    loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
+                if loading_msg_id:
+                    await self.edit_message_text(chat_id, loading_msg_id, "⚠️ No active range found right now. Please try again later.")
+                else:
+                    await self.send_message(
+                        chat_id,
+                        "⚠️ No active range found right now. Please try again later.",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
+                return
+
+            async def _reserve_sx() -> dict[str, Any] | StexSMSError:
+                async with self._mk_reserve_sem:
+                    try:
+                        return await self.stex.get_number(target_range)
+                    except StexSMSError as exc:
+                        return exc
+
+            batch_results = await asyncio.gather(*(_reserve_sx() for _ in range(user_limit)))
+            if loading_task_sx:
+                loading_res = await loading_task_sx
+                loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
+            success_items = [r for r in batch_results if isinstance(r, dict)]
+            if not success_items:
+                first_err = next((r for r in batch_results if isinstance(r, StexSMSError)), None)
+                err_msg = (
+                    f"⚠️ StexSMS ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
+                    if (is_admin and first_err)
+                    else "⚠️ No numbers available for this country right now. Please try another country."
+                )
+                if loading_msg_id:
+                    await self.edit_message_text(chat_id, loading_msg_id, err_msg)
+                else:
+                    await self.send_message(
+                        chat_id,
+                        err_msg,
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
+                return
+
+            base_req_id = int(time.time() * 1000) * 100
+            exp_iso = (
+                datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=15)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            allocated_sx: list[tuple[int, str, str, str]] = []
+            for idx, res in enumerate(success_items):
+                full_num = str(res.get("no_plus_number") or res.get("full_number") or "").lstrip("+")
+                cty = str(res.get("country") or target_range)
+                if full_num:
+                    allocated_sx.append((base_req_id + idx, full_num, cty, exp_iso))
+
+            if not allocated_sx:
+                if loading_msg_id:
+                    await self.edit_message_text(chat_id, loading_msg_id, "⚠️ Could not reserve numbers right now. Please try again.")
+                else:
+                    await self.send_message(
+                        chat_id,
+                        "⚠️ Could not reserve numbers right now. Please try again.",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
+                return
+
+            country = allocated_sx[0][2]
+            nums_only = [a[1] for a in allocated_sx]
+            cc_removed = self._user_cc_removed.get(user_id, False)
+            _, c_disp = format_country_with_flag(country, nums_only[0])
+            card_text = (
+                f"📱 <b>Service:</b> {html.escape(svc)}\n"
+                f"🌍 <b>Country:</b> {html.escape(c_disp)}\n"
+                "⏰ <b>Number validity:</b> 15 minutes. All OTPs received within 15 minutes "
+                "will be sent to your inbox.\n\n"
+                "<b>NEW NUMBER</b>"
+            )
+            card_markup = number_card_inline_keyboard(
+                service_name=svc,
+                numbers=nums_only,
+                cc_removed=cc_removed,
+                otp_group_url=self.otp_group_url,
+                country=country,
+            )
+            if edit_message_id:
+                await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
+                card_msg_id = edit_message_id
+            else:
+                if loading_msg_id:
+                    _, sent_res = await asyncio.gather(
+                        self.edit_message_text(chat_id, loading_msg_id, "✅ <b>Number Ready</b>"),
+                        self.send_message(chat_id, card_text, reply_markup=card_markup),
+                    )
+                else:
+                    _, sent_res = await asyncio.gather(
+                        self.send_message(
+                            chat_id,
+                            "✅ <b>Number Ready</b>",
+                            reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        ),
+                        self.send_message(chat_id, card_text, reply_markup=card_markup),
+                    )
+                card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
+
+            self._last_range[user_id] = f"SX:{target_range}"
+            batch_rows = [
+                (req_id, user_id, full_num, cty, target_range, svc, exp, card_msg_id, "stex")
+                for req_id, full_num, cty, exp in allocated_sx
             ]
             asyncio.create_task(asyncio.to_thread(self.db.save_mk_requests_batch, batch_rows))
             return

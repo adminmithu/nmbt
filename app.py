@@ -30,6 +30,7 @@ from ivas_client import IVASError
 from miahsms_client import MiahSMSError
 from mk_catalog import country_for_range, format_country_with_flag, get_default_user_rate, get_rate_for_number
 from mk_client import MKNetworkError
+from stex_client import StexSMSError
 
 load_dotenv()
 
@@ -238,7 +239,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                     logger.exception("Unexpected MK poll error: %s", exc)
 
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=max(1.5, MK_POLL_INTERVAL_SECONDS))
+            await asyncio.wait_for(stop_event.wait(), timeout=max(1.0, MK_POLL_INTERVAL_SECONDS))
         except asyncio.TimeoutError:
             pass
 
@@ -666,7 +667,7 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                 logger.exception("Unexpected MiahSMS console error: %s", exc)
 
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=1.5)
+            await asyncio.wait_for(stop_event.wait(), timeout=0.8)
         except asyncio.TimeoutError:
             pass
 
@@ -706,6 +707,189 @@ async def _hot_post_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> 
 
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=1800)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
+    """Poll StexSMS /success-otp (user OTPs) & /console (global live feed -> OTP Group) every 3s,
+    and refresh /liveaccess ranges every 60s."""
+    import time as _time
+
+    thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
+    tg_sem = asyncio.Semaphore(25)
+    last_access_sync = 0.0
+    boot_ms = int((_time.time() - 30) * 1000)
+
+    while not stop_event.is_set():
+        if bot._is_stex_enabled():
+            now_m = asyncio.get_running_loop().time()
+            if (now_m - last_access_sync) >= 60.0:
+                try:
+                    await bot.sync_stex_ranges()
+                except Exception as exc:
+                    logger.warning("StexSMS liveaccess sync error: %s", exc)
+                last_access_sync = now_m
+
+            # 1 & 2) Poll /success-otp and /console in parallel for instant delivery
+            succ_res, con_res = await asyncio.gather(
+                bot.stex.success_otp(),
+                bot.stex.console(),
+                return_exceptions=True,
+            )
+
+            if isinstance(succ_res, BaseException):
+                if isinstance(succ_res, StexSMSError):
+                    logger.warning("StexSMS /success-otp error (%s): %s", succ_res.status_code, succ_res.message)
+                else:
+                    logger.exception("Unexpected StexSMS /success-otp error: %s", succ_res)
+            else:
+                otps = (succ_res.get("data") or {}).get("otps") or []
+                if otps:
+                    active_reqs = await asyncio.to_thread(db.get_active_mk_requests)
+                    num_to_req: dict[str, dict[str, Any]] = {}
+                    for r in active_reqs:
+                        if (r.get("provider") or "mk") == "stex":
+                            num_to_req[str(r["number"]).lstrip("+")] = r
+
+                    async def _deliver_stex_user(item: dict[str, Any]) -> None:
+                        num = str(item.get("number") or "").strip().lstrip("+")
+                        msg_txt = str(item.get("message") or "").strip()
+                        if not num or not msg_txt:
+                            return
+                        otp_id = str(item.get("otp_id") or f"{num}:{item.get('time') or ''}:{msg_txt[:25]}")
+                        if not await asyncio.to_thread(db.mark_sms_id_seen, f"stex_u:{otp_id}"):
+                            return
+
+                        req_info = num_to_req.get(num)
+                        if not req_info:
+                            return
+                        owner_id = int(req_info["user_id"])
+                        rng_code = str(req_info.get("range_code") or "")
+                        country = str(req_info.get("country") or rng_code or "Unknown")
+                        svc = str(req_info.get("service_name") or "Service")
+                        final_otp = extract_otp(msg_txt)
+                        rate_bdt, rate_usd = get_rate_for_number(rng_code, num)
+                        global_pct_raw = db.get_setting("global_rate_pct", "off").strip().lower()
+                        if global_pct_raw not in ("", "off"):
+                            try:
+                                default_user_bdt = round(rate_bdt * float(global_pct_raw) / 100.0, 2)
+                            except ValueError:
+                                default_user_bdt = get_default_user_rate(rng_code, num)
+                        else:
+                            default_user_bdt = get_default_user_rate(rng_code, num)
+                        base_earn = db.get_effective_user_rate(rng_code, default_user_bdt)
+                        user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
+                        payload = {"source": svc, "number": num, "range_name": country, "message": msg_txt}
+
+                        async def _send_u() -> None:
+                            try:
+                                u_txt, u_otp = format_user_otp_message(payload)
+                                await bot.send_message(
+                                    owner_id,
+                                    u_txt,
+                                    reply_markup=user_otp_inline_keyboard(final_otp or u_otp, added_tk=user_earn),
+                                )
+                                db.update_mk_request_status(int(req_info["request_id"]), "success")
+                            except Exception as exc:
+                                logger.warning("StexSMS user DM failed (%s): %s", owner_id, exc)
+
+                        async def _send_g() -> None:
+                            if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+                                try:
+                                    g_txt, g_otp = format_otp_group_message(payload)
+                                    await bot.send_message(
+                                        TELEGRAM_LOG_CHAT_ID,
+                                        g_txt,
+                                        reply_markup=otp_group_inline_keyboard(final_otp or g_otp, bot.bot_username),
+                                        message_thread_id=thread_id,
+                                    )
+                                except Exception as exc:
+                                    logger.warning("StexSMS user group post failed: %s", exc)
+
+                        def _persist_u() -> None:
+                            db.save_message(
+                                number=num,
+                                source=svc,
+                                message=msg_txt,
+                                otp=final_otp,
+                                received_at=str(item.get("time") or ""),
+                                range_name=country,
+                                rate_bdt=rate_bdt,
+                                rate_usd=rate_usd,
+                                user_id=owner_id,
+                                user_earned_bdt=user_earn,
+                            )
+
+                        async with tg_sem:
+                            await asyncio.gather(_send_u(), _send_g(), asyncio.to_thread(_persist_u))
+
+                    await asyncio.gather(*(_deliver_stex_user(it) for it in otps), return_exceptions=True)
+
+            if isinstance(con_res, BaseException):
+                if isinstance(con_res, StexSMSError):
+                    logger.warning("StexSMS /console error (%s): %s", con_res.status_code, con_res.message)
+                else:
+                    logger.exception("Unexpected StexSMS /console error: %s", con_res)
+            else:
+                hits = (con_res.get("data") or {}).get("hits") or []
+
+                async def _deliver_stex_hit(h: dict[str, Any]) -> None:
+                    hit_time = int(h.get("time") or 0)
+                    if hit_time and hit_time < boot_ms:
+                        return
+                    rng = str(h.get("range") or "").strip().upper()
+                    sid = str(h.get("sid") or "Service").strip()
+                    msg_txt = str(h.get("message") or "").strip()
+                    if not rng or not msg_txt:
+                        return
+                    hit_key = f"stex_c:{rng}:{sid}:{hit_time}:{msg_txt[:25]}"
+                    if not await asyncio.to_thread(db.mark_sms_id_seen, hit_key):
+                        return
+
+                    clean_digits = "".join(ch for ch in rng if ch.isdigit())
+                    _, c_disp = format_country_with_flag("", clean_digits or rng)
+                    otp_val = extract_otp(msg_txt)
+                    rate_bdt, rate_usd = get_rate_for_number(rng, clean_digits or rng)
+
+                    async def _send_hit_group() -> None:
+                        if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+                            card_text, _ = format_radar_feed_message({
+                                "country": c_disp,
+                                "range": rng,
+                                "service": sid,
+                                "message": msg_txt,
+                            })
+                            async with tg_sem:
+                                await bot.send_message(
+                                    TELEGRAM_LOG_CHAT_ID,
+                                    card_text,
+                                    reply_markup=radar_group_inline_keyboard(rng, bot.bot_username),
+                                    message_thread_id=thread_id,
+                                )
+
+                    await asyncio.gather(
+                        _send_hit_group(),
+                        asyncio.to_thread(
+                            db.save_message,
+                            rng,
+                            sid,
+                            msg_txt,
+                            otp_val,
+                            str(hit_time),
+                            c_disp,
+                            rate_bdt,
+                            rate_usd,
+                            None,
+                            0.0,
+                        ),
+                    )
+
+                if hits:
+                    await asyncio.gather(*(_deliver_stex_hit(h) for h in hits), return_exceptions=True)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=1.0)
         except asyncio.TimeoutError:
             pass
 
@@ -763,17 +947,18 @@ async def lifespan(app: FastAPI):
         daily_report_task = asyncio.create_task(_supervise("daily_midnight_report", lambda: _daily_midnight_report_loop(bot, stop_event)))
         ivas_task = asyncio.create_task(_supervise("ivas_sync", lambda: _ivas_sync_loop(bot, stop_event)))
         miahsms_task = asyncio.create_task(_supervise("miahsms_console", lambda: _miahsms_console_loop(bot, stop_event)))
+        stex_task = asyncio.create_task(_supervise("stex_console", lambda: _stex_console_loop(bot, stop_event)))
         hot_post_task = asyncio.create_task(_supervise("hot_post", lambda: _hot_post_loop(bot, stop_event)))
-        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, hot_post_task):
+        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, hot_post_task):
             task.add_done_callback(_on_task_done)
 
         try:
             yield
         finally:
             stop_event.set()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, hot_post_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, hot_post_task):
                 task.cancel()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, hot_post_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, hot_post_task):
                 try:
                     await task
                 except asyncio.CancelledError:

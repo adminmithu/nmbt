@@ -1325,8 +1325,8 @@ class BotDatabase:
             total_deleted += conn.execute("DELETE FROM deliveries WHERE received_at < ?", (cutoff,)).rowcount
         return total_deleted
 
-    def sync_mk_ranges(self, items: list[dict[str, Any]]) -> None:
-        """Persist live MK /access_list ranges and mark missing ranges inactive."""
+    def sync_mk_ranges(self, items: list[dict[str, Any]], prefix: str = "") -> None:
+        """Persist live provider ranges and mark missing ranges (for that prefix) inactive."""
         if not items:
             return
         now = int(time.time())
@@ -1361,10 +1361,16 @@ class BotDatabase:
 
             if active_codes:
                 placeholders = ",".join("?" for _ in active_codes)
-                conn.execute(
-                    f"UPDATE dynamic_ranges SET is_active = 0, updated_at = ? WHERE range_code NOT IN ({placeholders})",
-                    [now, *active_codes],
-                )
+                if prefix:
+                    conn.execute(
+                        f"UPDATE dynamic_ranges SET is_active = 0, updated_at = ? WHERE range_code LIKE ? AND range_code NOT IN ({placeholders})",
+                        [now, f"{prefix}%", *active_codes],
+                    )
+                else:
+                    conn.execute(
+                        f"UPDATE dynamic_ranges SET is_active = 0, updated_at = ? WHERE range_code NOT LIKE 'SX:%' AND range_code NOT LIKE 'MS:%' AND range_code NOT IN ({placeholders})",
+                        [now, *active_codes],
+                    )
         self._dynamic_ranges_cache = None
 
     def get_dynamic_ranges(self) -> list[dict[str, Any]]:

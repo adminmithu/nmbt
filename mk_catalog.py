@@ -88,8 +88,10 @@ def get_countries_for_service(
     dynamic_rows: list[dict] | None = None,
     include_mk: bool = True,
     include_voltx: bool = True,
+    include_miahsms: bool = False,
+    include_stex: bool = False,
 ) -> list[CountryRange]:
-    """Return CountryRange items for a service, merged with live MK/Voltx dynamic_ranges."""
+    """Return CountryRange items for a service, merged with live MK/MiahSMS/StexSMS dynamic_ranges."""
     dyn_by_code: dict[str, dict] = {}
     if dynamic_rows:
         for row in dynamic_rows:
@@ -108,19 +110,26 @@ def get_countries_for_service(
             if service_name == "All Platforms" or service_name in c.services:
                 result.append(c)
 
-    # Append any brand-new ranges discovered from MK /access_list or Voltx /liveaccess
+    # Append live ranges discovered from MK, MiahSMS (MS:), or StexSMS (SX:)
     if dynamic_rows:
         for row in dynamic_rows:
             code = str(row["range_code"])
+            is_ms = code.startswith("MS:")
+            is_sx = code.startswith("SX:")
             is_vx = code.startswith("S2:") or code.startswith("VX:")
             if is_vx and not include_voltx:
                 continue
-            if not is_vx and not include_mk:
+            if is_ms and not include_miahsms:
+                continue
+            if is_sx and not include_stex:
+                continue
+            if not (is_vx or is_ms or is_sx) and not include_mk:
                 continue
             if code in seen_codes or not row.get("is_active", 1):
                 continue
             country = str(row.get("country") or "Unknown").strip()
-            flag, _ = format_country_with_flag(country, code[3:] if is_vx else code)
+            raw_code = code[3:] if (is_vx or is_ms or is_sx) else code
+            flag, _ = format_country_with_flag(country.replace("💠", "").strip(), raw_code)
             svcs_raw = str(row.get("services") or "All Platforms")
             if "all" in svcs_raw.lower():
                 svcs = _ALL
@@ -143,11 +152,12 @@ def find_country_by_label(
     if dynamic_rows:
         for row in dynamic_rows:
             code = str(row["range_code"])
-            is_vx = code.startswith("S2:") or code.startswith("VX:")
+            has_pref = code.startswith(("S2:", "VX:", "MS:", "SX:"))
             country = str(row.get("country") or "Unknown").strip()
-            flag, _ = format_country_with_flag(country, code[3:] if is_vx else code)
+            raw_code = code[3:] if has_pref else code
+            flag, _ = format_country_with_flag(country.replace("💠", "").strip(), raw_code)
             lbl = f"{flag} {country}"
-            if lbl.lower() == clean or country.lower() == clean or code.lower() == clean:
+            if lbl.lower() == clean or country.lower() == clean or code.lower() == clean or raw_code.lower() == clean:
                 return CountryRange(lbl, country, code, _ALL)
     return None
 
