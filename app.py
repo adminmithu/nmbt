@@ -703,7 +703,7 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                 logger.exception("Unexpected MiahSMS console error: %s", exc)
 
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=0.4)
+            await asyncio.wait_for(stop_event.wait(), timeout=1.2)
         except asyncio.TimeoutError:
             pass
 

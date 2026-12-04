@@ -54,17 +54,25 @@ class MiahSMSClient:
         if not self.api_key:
             raise MiahSMSError(401, "MIAHSMS_API_KEY is not configured")
         url = f"{self.base_url}/{path.lstrip('/')}"
-        try:
-            resp = await self.client.request(
-                method,
-                url,
-                headers=self._headers(),
-                params=params,
-                json=json_body,
-                timeout=20.0,
-            )
-        except httpx.HTTPError as exc:
-            raise MiahSMSError(503, f"Network error: {exc}") from exc
+        resp: httpx.Response | None = None
+        for attempt in range(2):
+            try:
+                resp = await self.client.request(
+                    method,
+                    url,
+                    headers=self._headers(),
+                    params=params,
+                    json=json_body,
+                    timeout=20.0,
+                )
+                break
+            except httpx.RemoteProtocolError as exc:
+                if attempt == 0:
+                    continue
+                raise MiahSMSError(503, f"Network error: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise MiahSMSError(503, f"Network error: {exc}") from exc
+        assert resp is not None
 
         try:
             data = resp.json()
