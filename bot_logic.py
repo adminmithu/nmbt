@@ -394,7 +394,11 @@ class TelegramBotHandler:
             resp = await self.client.post(url, json=payload, timeout=35.0)
             data = resp.json()
             if not data.get("ok"):
-                logger.error("Telegram %s failed: %s", method, data)
+                desc = str(data.get("description") or "").lower()
+                if "message is not modified" in desc or "message can't be edited" in desc:
+                    logger.debug("Telegram %s skipped: %s", method, data.get("description"))
+                else:
+                    logger.error("Telegram %s failed: %s", method, data)
             return data
         except (httpx.HTTPError, ValueError) as exc:
             logger.error("Telegram %s error: %s", method, exc)
@@ -2951,8 +2955,12 @@ class TelegramBotHandler:
                 country=country,
             )
             if edit_message_id:
-                await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
-                card_msg_id = edit_message_id
+                edit_res = await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
+                if edit_res and edit_res.get("ok"):
+                    card_msg_id = edit_message_id
+                else:
+                    sent_res = await self.send_message(chat_id, card_text, reply_markup=card_markup)
+                    card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
             else:
                 if loading_msg_id:
                     _, sent_res = await asyncio.gather(
@@ -3109,8 +3117,12 @@ class TelegramBotHandler:
                 country=country,
             )
             if edit_message_id:
-                await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
-                card_msg_id = edit_message_id
+                edit_res = await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
+                if edit_res and edit_res.get("ok"):
+                    card_msg_id = edit_message_id
+                else:
+                    sent_res = await self.send_message(chat_id, card_text, reply_markup=card_markup)
+                    card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
             else:
                 if loading_msg_id:
                     _, sent_res = await asyncio.gather(
@@ -3267,8 +3279,12 @@ class TelegramBotHandler:
                 country=country,
             )
             if edit_message_id:
-                await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
-                card_msg_id = edit_message_id
+                edit_res = await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
+                if edit_res and edit_res.get("ok"):
+                    card_msg_id = edit_message_id
+                else:
+                    sent_res = await self.send_message(chat_id, card_text, reply_markup=card_markup)
+                    card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
             else:
                 if loading_msg_id:
                     _, sent_res = await asyncio.gather(
