@@ -72,6 +72,12 @@ def get_all_services(dynamic_rows: list[dict] | None = None) -> list[str]:
         for row in dynamic_rows:
             if not row.get("is_active", 1):
                 continue
+            if service_name and service_name != "All Platforms":
+                svcs_raw = str(row.get("services") or "All Platforms")
+                if "all" not in svcs_raw.lower():
+                    svcs_list = [s.strip().lower() for s in svcs_raw.split(",") if s.strip()]
+                    if service_name.lower() not in svcs_list:
+                        continue
             svcs_raw = str(row.get("services") or "")
             for part in svcs_raw.split(","):
                 s = part.strip()
@@ -111,6 +117,14 @@ def get_countries_for_service(
                 result.append(c)
 
     # Append live ranges discovered from MK, MiahSMS (MS:), or StexSMS (SX:)
+    # Group by (panel, base_country) so multiple ranges for the same country show as (1), (2), (3)
+    pending_dyn: list[tuple[tuple[str, str], str, str, str, bool, tuple[str, ...]]] = []
+    panel_country_counts: dict[tuple[str, str], int] = {}
+    if include_mk:
+        for c in result:
+            k = ("mk", c.country.strip().lower())
+            panel_country_counts[k] = panel_country_counts.get(k, 0) + 1
+
     if dynamic_rows:
         for row in dynamic_rows:
             code = str(row["range_code"])
@@ -127,16 +141,46 @@ def get_countries_for_service(
                 continue
             if code in seen_codes or not row.get("is_active", 1):
                 continue
-            country = str(row.get("country") or "Unknown").strip()
+
+            panel = "sx" if is_sx else ("ms" if is_ms else ("vx" if is_vx else "mk"))
             raw_code = code[3:] if (is_vx or is_ms or is_sx) else code
-            flag, _ = format_country_with_flag(country.replace("💠", "").strip(), raw_code)
+            raw_country = str(row.get("country") or "").strip()
+            has_badge = "💠" in raw_country
+            base_country = raw_country.replace("💠", "").strip()
+            if not base_country or base_country.lower() == "unknown" or any(ch.isdigit() for ch in base_country):
+                resolved = country_for_range(raw_code)
+                if resolved != "Unknown":
+                    base_country = resolved
+            if not base_country or base_country.lower() == "unknown":
+                base_country = raw_code
+
             svcs_raw = str(row.get("services") or "All Platforms")
             if "all" in svcs_raw.lower():
                 svcs = _ALL
             else:
                 svcs = tuple(s.strip() for s in svcs_raw.split(",") if s.strip()) or _ALL
-            if service_name == "All Platforms" or any(s.lower() == service_name.lower() for s in svcs):
-                result.append(CountryRange(f"{flag} {country}", country, code, svcs))
+            if not (service_name == "All Platforms" or any(s.lower() == service_name.lower() for s in svcs)):
+                continue
+
+            dedup_key = (panel, base_country.lower())
+            panel_country_counts[dedup_key] = panel_country_counts.get(dedup_key, 0) + 1
+            pending_dyn.append((dedup_key, base_country, code, raw_code, (is_sx or has_badge), svcs))
+
+    panel_country_idx: dict[tuple[str, str], int] = {}
+    if include_mk:
+        for c in result:
+            k = ("mk", c.country.strip().lower())
+            panel_country_idx[k] = panel_country_idx.get(k, 0) + 1
+
+    for dedup_key, base_country, code, raw_code, is_badged, svcs in pending_dyn:
+        total = panel_country_counts.get(dedup_key, 1)
+        idx = panel_country_idx.get(dedup_key, 0) + 1
+        panel_country_idx[dedup_key] = idx
+        num_suffix = f" ({idx})" if total > 1 else ""
+        badge_suffix = " 💠" if is_badged else ""
+        country_disp = f"{base_country}{num_suffix}{badge_suffix}"
+        flag, _ = format_country_with_flag(base_country, raw_code)
+        result.append(CountryRange(f"{flag} {country_disp}", country_disp, code, svcs))
 
     return result
 
@@ -144,21 +188,60 @@ def get_countries_for_service(
 def find_country_by_label(
     label: str,
     dynamic_rows: list[dict] | None = None,
+    service_name: str | None = None,
 ) -> CountryRange | None:
     clean = label.replace("🔥", "").strip().lower()
     for c in MK_CATALOG:
         if c.label.lower() == clean or c.country.lower() == clean or c.range_code.lower() == clean:
             return c
     if dynamic_rows:
+        # Check numbered labels per (panel, base_country) as well as direct labels
+        panel_counts: dict[tuple[str, str], int] = {}
+        parsed: list[tuple[tuple[str, str], str, str, str, bool]] = []
         for row in dynamic_rows:
+            if not row.get("is_active", 1):
+                continue
+            if service_name and service_name != "All Platforms":
+                svcs_raw = str(row.get("services") or "All Platforms")
+                if "all" not in svcs_raw.lower():
+                    svcs_list = [s.strip().lower() for s in svcs_raw.split(",") if s.strip()]
+                    if service_name.lower() not in svcs_list:
+                        continue
             code = str(row["range_code"])
             has_pref = code.startswith(("S2:", "VX:", "MS:", "SX:"))
-            country = str(row.get("country") or "Unknown").strip()
+            panel = code[:2].lower() if has_pref else "mk"
             raw_code = code[3:] if has_pref else code
-            flag, _ = format_country_with_flag(country.replace("💠", "").strip(), raw_code)
-            lbl = f"{flag} {country}"
-            if lbl.lower() == clean or country.lower() == clean or code.lower() == clean or raw_code.lower() == clean:
-                return CountryRange(lbl, country, code, _ALL)
+            raw_country = str(row.get("country") or "Unknown").strip()
+            is_badged = "💠" in raw_country or code.startswith("SX:")
+            base_country = raw_country.replace("💠", "").strip()
+            if not base_country or base_country.lower() == "unknown" or any(ch.isdigit() for ch in base_country):
+                resolved = country_for_range(raw_code)
+                if resolved != "Unknown":
+                    base_country = resolved
+            if not base_country or base_country.lower() == "unknown":
+                base_country = raw_code
+            k = (panel, base_country.lower())
+            panel_counts[k] = panel_counts.get(k, 0) + 1
+            parsed.append((k, base_country, code, raw_code, is_badged))
+
+        panel_idx: dict[tuple[str, str], int] = {}
+        for k, base_country, code, raw_code, is_badged in parsed:
+            total = panel_counts.get(k, 1)
+            idx = panel_idx.get(k, 0) + 1
+            panel_idx[k] = idx
+            flag, _ = format_country_with_flag(base_country, raw_code)
+            badge_suffix = " 💠" if is_badged else ""
+            lbl_plain = f"{flag} {base_country}{badge_suffix}"
+            lbl_num = f"{flag} {base_country} ({idx}){badge_suffix}" if total > 1 else lbl_plain
+            if clean in (
+                lbl_num.lower(),
+                lbl_plain.lower(),
+                f"{base_country} ({idx}){badge_suffix}".lower(),
+                f"{base_country}{badge_suffix}".lower(),
+                code.lower(),
+                raw_code.lower(),
+            ):
+                return CountryRange(lbl_num, f"{base_country}{badge_suffix}", code, _ALL)
     return None
 
 
@@ -213,23 +296,42 @@ COUNTRY_META: dict[str, tuple[str, str]] = {
     "united kingdom": ("🇬🇧", "GB"), "uk": ("🇬🇧", "GB"), "united states": ("🇺🇸", "US"),
     "usa": ("🇺🇸", "US"), "uruguay": ("🇺🇾", "UY"), "uzbekistan": ("🇺🇿", "UZ"),
     "venezuela": ("🇻🇪", "VE"), "vietnam": ("🇻🇳", "VN"), "yemen": ("🇾🇪", "YE"),
+    "andorra": ("🇦🇩", "AD"), "belize": ("🇧🇿", "BZ"), "bhutan": ("🇧🇹", "BT"),
+    "botswana": ("🇧🇼", "BW"), "brunei": ("🇧🇳", "BN"), "cape verde": ("🇨🇻", "CV"),
+    "central african republic": ("🇨🇫", "CF"), "comoros": ("🇰🇲", "KM"), "dr congo": ("🇨🇩", "CD"),
+    "equatorial guinea": ("🇬🇶", "GQ"), "eritrea": ("🇪🇷", "ER"), "eswatini": ("🇸🇿", "SZ"),
+    "fiji": ("🇫🇯", "FJ"), "gibraltar": ("🇬🇮", "GI"), "guinea-bissau": ("🇬🇼", "GW"),
+    "guyana": ("🇬🇾", "GY"), "iceland": ("🇮🇸", "IS"), "kosovo": ("🇽🇰", "XK"),
+    "lesotho": ("🇱🇸", "LS"), "luxembourg": ("🇱🇺", "LU"), "macau": ("🇲🇴", "MO"),
+    "maldives": ("🇲🇻", "MV"), "malta": ("🇲🇹", "MT"), "mauritius": ("🇲🇺", "MU"),
+    "monaco": ("🇲🇨", "MC"), "montenegro": ("🇲🇪", "ME"), "namibia": ("🇳🇦", "NA"),
+    "north korea": ("🇰🇵", "KP"), "papua new guinea": ("🇵🇬", "PG"), "reunion": ("🇷🇪", "RE"),
+    "samoa": ("🇼🇸", "WS"), "sao tome": ("🇸🇹", "ST"), "seychelles": ("🇸🇨", "SC"),
+    "slovakia": ("🇸🇰", "SK"), "solomon islands": ("🇸🇧", "SB"), "suriname": ("🇸🇷", "SR"),
+    "timor-leste": ("🇹🇱", "TL"), "tonga": ("🇹🇴", "TO"), "vanuatu": ("🇻🇺", "VU"),
     "zambia": ("🇿🇲", "ZM"), "zimbabwe": ("🇿🇼", "ZW"),
 }
 
 _PREFIX_FLAGS: tuple[tuple[str, str], ...] = (
-    ("880", "🇧🇩"), ("855", "🇰🇭"), ("856", "🇱🇦"), ("998", "🇺🇿"), ("996", "🇰🇬"),
-    ("995", "🇬🇪"), ("994", "🇦🇿"), ("993", "🇹🇲"), ("992", "🇹🇯"), ("977", "🇳🇵"),
+    ("886", "🇹🇼"), ("880", "🇧🇩"), ("856", "🇱🇦"), ("855", "🇰🇭"), ("853", "🇲🇴"), ("852", "🇭🇰"), ("850", "🇰🇵"),
+    ("998", "🇺🇿"), ("996", "🇰🇬"), ("995", "🇬🇪"), ("994", "🇦🇿"), ("993", "🇹🇲"), ("992", "🇹🇯"), ("977", "🇳🇵"),
     ("976", "🇲🇳"), ("975", "🇧🇹"), ("974", "🇶🇦"), ("973", "🇧🇭"), ("972", "🇮🇱"),
     ("971", "🇦🇪"), ("970", "🇵🇸"), ("968", "🇴🇲"), ("967", "🇾🇪"), ("966", "🇸🇦"),
-    ("965", "🇰🇼"), ("964", "🇮🇶"), ("963", "🇸🇾"), ("962", "🇯🇴"), ("961", "🇱🇧"),
-    ("598", "🇺🇾"), ("595", "🇵🇾"), ("593", "🇪🇨"), ("591", "🇧🇴"), ("509", "🇭🇹"),
+    ("965", "🇰🇼"), ("964", "🇮🇶"), ("963", "🇸🇾"), ("962", "🇯🇴"), ("961", "🇱🇧"), ("960", "🇲🇻"),
+    ("685", "🇼🇸"), ("679", "🇫🇯"), ("678", "🇻🇺"), ("677", "🇸🇧"), ("676", "🇹🇴"), ("675", "🇵🇬"), ("673", "🇧🇳"), ("670", "🇹🇱"),
+    ("598", "🇺🇾"), ("597", "🇸🇷"), ("595", "🇵🇾"), ("593", "🇪🇨"), ("592", "🇬🇾"), ("591", "🇧🇴"), ("509", "🇭🇹"),
     ("507", "🇵🇦"), ("506", "🇨🇷"), ("505", "🇳🇮"), ("504", "🇭🇳"), ("503", "🇸🇻"),
-    ("502", "🇬🇹"), ("380", "🇺🇦"), ("375", "🇧🇾"), ("373", "🇲🇩"), ("372", "🇪🇪"),
-    ("371", "🇱🇻"), ("370", "🇱🇹"), ("358", "🇫🇮"), ("353", "🇮🇪"), ("351", "🇵🇹"),
-    ("297", "🇦🇼"), ("265", "🇲🇼"), ("263", "🇿🇼"), ("260", "🇿🇲"), ("258", "🇲🇿"),
-    ("257", "🇧🇮"), ("256", "🇺🇬"), ("255", "🇹🇿"), ("254", "🇰🇪"), ("252", "🇸🇴"),
-    ("251", "🇪🇹"), ("250", "🇷🇼"), ("249", "🇸🇩"), ("244", "🇦🇴"), ("241", "🇬🇦"),
-    ("237", "🇨🇲"), ("234", "🇳🇬"), ("233", "🇬🇭"), ("232", "🇸🇱"), ("231", "🇱🇷"),
+    ("502", "🇬🇹"), ("501", "🇧🇿"), ("421", "🇸🇰"), ("420", "🇨🇿"),
+    ("389", "🇲🇰"), ("387", "🇧🇦"), ("386", "🇸🇮"), ("385", "🇭🇷"), ("383", "🇽🇰"), ("382", "🇲🇪"), ("381", "🇷🇸"),
+    ("380", "🇺🇦"), ("377", "🇲🇨"), ("376", "🇦🇩"), ("375", "🇧🇾"), ("374", "🇦🇲"), ("373", "🇲🇩"), ("372", "🇪🇪"),
+    ("371", "🇱🇻"), ("370", "🇱🇹"), ("359", "🇧🇬"), ("358", "🇫🇮"), ("357", "🇨🇾"), ("356", "🇲🇹"), ("355", "🇦🇱"),
+    ("354", "🇮🇸"), ("353", "🇮🇪"), ("352", "🇱🇺"), ("351", "🇵🇹"), ("350", "🇬🇮"),
+    ("297", "🇦🇼"), ("291", "🇪🇷"), ("269", "🇰🇲"), ("268", "🇸🇿"), ("267", "🇧🇼"), ("266", "🇱🇸"),
+    ("265", "🇲🇼"), ("264", "🇳🇦"), ("263", "🇿🇼"), ("262", "🇷🇪"), ("261", "🇲🇬"), ("260", "🇿🇲"),
+    ("258", "🇲🇿"), ("257", "🇧🇮"), ("256", "🇺🇬"), ("255", "🇹🇿"), ("254", "🇰🇪"), ("253", "🇩🇯"), ("252", "🇸🇴"),
+    ("251", "🇪🇹"), ("250", "🇷🇼"), ("249", "🇸🇩"), ("248", "🇸🇨"), ("245", "🇬🇼"), ("244", "🇦🇴"),
+    ("243", "🇨🇩"), ("242", "🇨🇬"), ("241", "🇬🇦"), ("240", "🇬🇶"), ("239", "🇸🇹"), ("238", "🇨🇻"),
+    ("237", "🇨🇲"), ("236", "🇨🇫"), ("235", "🇹🇩"), ("234", "🇳🇬"), ("233", "🇬🇭"), ("232", "🇸🇱"), ("231", "🇱🇷"), ("230", "🇲🇺"),
     ("229", "🇧🇯"), ("228", "🇹🇬"), ("227", "🇳🇪"), ("226", "🇧🇫"), ("225", "🇨🇮"),
     ("224", "🇬🇳"), ("223", "🇲🇱"), ("222", "🇲🇷"), ("221", "🇸🇳"), ("220", "🇬🇲"),
     ("218", "🇱🇾"), ("216", "🇹🇳"), ("213", "🇩🇿"), ("212", "🇲🇦"), ("98", "🇮🇷"),
@@ -254,19 +356,25 @@ def flag_for_number(number: str) -> str:
 
 
 _PREFIX_COUNTRIES: dict[str, str] = {
-    "880": "Bangladesh", "855": "Cambodia", "856": "Laos", "998": "Uzbekistan", "996": "Kyrgyzstan",
-    "995": "Georgia", "994": "Azerbaijan", "993": "Turkmenistan", "992": "Tajikistan", "977": "Nepal",
+    "886": "Taiwan", "880": "Bangladesh", "856": "Laos", "855": "Cambodia", "853": "Macau", "852": "Hong Kong", "850": "North Korea",
+    "998": "Uzbekistan", "996": "Kyrgyzstan", "995": "Georgia", "994": "Azerbaijan", "993": "Turkmenistan", "992": "Tajikistan", "977": "Nepal",
     "976": "Mongolia", "975": "Bhutan", "974": "Qatar", "973": "Bahrain", "972": "Israel",
     "971": "UAE", "970": "Palestine", "968": "Oman", "967": "Yemen", "966": "Saudi Arabia",
-    "965": "Kuwait", "964": "Iraq", "963": "Syria", "962": "Jordan", "961": "Lebanon",
-    "598": "Uruguay", "595": "Paraguay", "593": "Ecuador", "591": "Bolivia", "509": "Haiti",
+    "965": "Kuwait", "964": "Iraq", "963": "Syria", "962": "Jordan", "961": "Lebanon", "960": "Maldives",
+    "685": "Samoa", "679": "Fiji", "678": "Vanuatu", "677": "Solomon Islands", "676": "Tonga", "675": "Papua New Guinea", "673": "Brunei", "670": "Timor-Leste",
+    "598": "Uruguay", "597": "Suriname", "595": "Paraguay", "593": "Ecuador", "592": "Guyana", "591": "Bolivia", "509": "Haiti",
     "507": "Panama", "506": "Costa Rica", "505": "Nicaragua", "504": "Honduras", "503": "El Salvador",
-    "502": "Guatemala", "380": "Ukraine", "375": "Belarus", "373": "Moldova", "372": "Estonia",
-    "371": "Latvia", "370": "Lithuania", "358": "Finland", "353": "Ireland", "351": "Portugal",
-    "297": "Aruba", "265": "Malawi", "263": "Zimbabwe", "260": "Zambia", "258": "Mozambique",
-    "257": "Burundi", "256": "Uganda", "255": "Tanzania", "254": "Kenya", "252": "Somalia",
-    "251": "Ethiopia", "250": "Rwanda", "249": "Sudan", "244": "Angola", "241": "Gabon",
-    "237": "Cameroon", "234": "Nigeria", "233": "Ghana", "232": "Sierra Leone", "231": "Liberia",
+    "502": "Guatemala", "501": "Belize", "421": "Slovakia", "420": "Czechia",
+    "389": "North Macedonia", "387": "Bosnia", "386": "Slovenia", "385": "Croatia", "383": "Kosovo", "382": "Montenegro", "381": "Serbia",
+    "380": "Ukraine", "377": "Monaco", "376": "Andorra", "375": "Belarus", "374": "Armenia", "373": "Moldova", "372": "Estonia",
+    "371": "Latvia", "370": "Lithuania", "359": "Bulgaria", "358": "Finland", "357": "Cyprus", "356": "Malta", "355": "Albania",
+    "354": "Iceland", "353": "Ireland", "352": "Luxembourg", "351": "Portugal", "350": "Gibraltar",
+    "297": "Aruba", "291": "Eritrea", "269": "Comoros", "268": "Eswatini", "267": "Botswana", "266": "Lesotho",
+    "265": "Malawi", "264": "Namibia", "263": "Zimbabwe", "262": "Reunion", "261": "Madagascar", "260": "Zambia",
+    "258": "Mozambique", "257": "Burundi", "256": "Uganda", "255": "Tanzania", "254": "Kenya", "253": "Djibouti", "252": "Somalia",
+    "251": "Ethiopia", "250": "Rwanda", "249": "Sudan", "248": "Seychelles", "245": "Guinea-Bissau", "244": "Angola",
+    "243": "DR Congo", "242": "Congo", "241": "Gabon", "240": "Equatorial Guinea", "239": "Sao Tome", "238": "Cape Verde",
+    "237": "Cameroon", "236": "Central African Republic", "235": "Chad", "234": "Nigeria", "233": "Ghana", "232": "Sierra Leone", "231": "Liberia", "230": "Mauritius",
     "229": "Benin", "228": "Togo", "227": "Niger", "226": "Burkina Faso", "225": "Ivory Coast",
     "224": "Guinea", "223": "Mali", "222": "Mauritania", "221": "Senegal", "220": "Gambia",
     "218": "Libya", "216": "Tunisia", "213": "Algeria", "212": "Morocco", "98": "Iran",
@@ -283,7 +391,7 @@ _PREFIX_COUNTRIES: dict[str, str] = {
 
 
 def country_for_range(number: str) -> str:
-    digits = str(number or "").strip().lstrip("+")
+    digits = "".join(ch for ch in str(number or "") if ch.isdigit())
     for prefix, _flag in _PREFIX_FLAGS:
         if digits.startswith(prefix) and prefix in _PREFIX_COUNTRIES:
             return _PREFIX_COUNTRIES[prefix]
@@ -292,7 +400,13 @@ def country_for_range(number: str) -> str:
 
 def format_country_with_flag(country: str, number: str = "") -> tuple[str, str]:
     """Return (flag_emoji, 'Flag Country (CODE)') for a country name or phone number."""
-    clean = str(country or "Unknown").strip()
+    clean = str(country or "").strip()
+    if (not clean or clean.lower() == "unknown" or any(ch.isdigit() for ch in clean)) and number:
+        resolved = country_for_range(number)
+        if resolved != "Unknown":
+            clean = resolved
+    if not clean:
+        clean = "Unknown"
     meta = COUNTRY_META.get(clean.lower())
     if meta:
         flag, code = meta

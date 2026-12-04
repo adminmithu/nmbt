@@ -803,10 +803,11 @@ class TelegramBotHandler:
         items: list[dict[str, Any]] = []
         for rng, svcs in by_range.items():
             clean_digits = "".join(ch for ch in rng if ch.isdigit())
-            _, disp = format_country_with_flag("", clean_digits or rng)
+            resolved = country_for_range(clean_digits or rng)
+            country = resolved if resolved != "Unknown" else rng
             items.append({
                 "range": f"SX:{rng}",
-                "country": f"{disp} 💠",
+                "country": f"{country} 💠",
                 "services": sorted(svcs),
                 "health": "excellent" if rng in hot_ranges else "good",
             })
@@ -857,9 +858,9 @@ class TelegramBotHandler:
         for rng, svcs in by_range.items():
             clean_digits = "".join(ch for ch in rng if ch.isdigit())
             country = console_countries.get(rng) or ""
-            if not country:
-                _, disp = format_country_with_flag("", clean_digits or rng)
-                country = disp
+            if not country or country.lower() == "unknown":
+                resolved = country_for_range(clean_digits or rng)
+                country = resolved if resolved != "Unknown" else rng
             items.append({
                 "range": f"MS:{rng}",
                 "country": country,
@@ -1627,7 +1628,7 @@ class TelegramBotHandler:
             svc = self._user_service.get(user_id) or "All Platforms"
             hidden_ranges = self.db.get_hidden_ranges()
             dyn_rows = self.db.get_dynamic_ranges()
-            country_item = find_country_by_label(text, dynamic_rows=dyn_rows)
+            country_item = find_country_by_label(text, dynamic_rows=dyn_rows, service_name=svc)
             if country_item and country_item.range_code not in hidden_ranges:
                 self._user_state.pop(user_id, None)
                 await self._assign_and_reply(
