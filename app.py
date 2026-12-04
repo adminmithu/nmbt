@@ -529,30 +529,30 @@ async def _ivas_sync_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) ->
 
 
 async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
-    """Poll MiahSMS /api/live-console incrementally (1.5s) for instant user OTPs & OTP Group forwarding,
-    and refresh /api/liveaccess ranges every 60s."""
+    """Poll MiahSMS /api/live-console incrementally (0.4s) for instant user OTPs & OTP Group forwarding,
+    and refresh /api/liveaccess ranges in the background every 60s."""
+    from collections import OrderedDict
+
     thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
     tg_sem = asyncio.Semaphore(25)
     last_access_sync = 0.0
     since_raw = db.get_setting("miahsms_last_id", "").strip()
     since_id = int(since_raw) if since_raw.isdigit() else None
+    seen_local: OrderedDict[str, None] = OrderedDict()
 
     while not stop_event.is_set():
         if bot._is_miahsms_enabled():
             now_m = asyncio.get_running_loop().time()
             if (now_m - last_access_sync) >= 60.0:
-                try:
-                    await bot.sync_miahsms_ranges()
-                except Exception as exc:
-                    logger.warning("MiahSMS liveaccess sync error: %s", exc)
                 last_access_sync = now_m
+                asyncio.create_task(bot.sync_miahsms_ranges())
 
             try:
                 if since_id is None:
                     init_res = await bot.miahsms.live_console(since=0, limit=55)
                     init_max = int((init_res.get("data") or {}).get("max_id") or 0)
                     since_id = init_max
-                    db.set_setting("miahsms_last_id", str(since_id))
+                    asyncio.create_task(asyncio.to_thread(db.set_setting, "miahsms_last_id", str(since_id)))
                 else:
                     res = await bot.miahsms.live_console(since=since_id, limit=100)
                     data = res.get("data") or {}
@@ -579,7 +579,14 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                 return
 
                             otp_id = str(item.get("otp_id") or item.get("id") or f"{num}:{otp_code}:{msg_txt[:30]}")
-                            if not await asyncio.to_thread(db.mark_sms_id_seen, f"miahsms:{otp_id}"):
+                            seen_key = f"miahsms:{otp_id}"
+                            if seen_key in seen_local:
+                                return
+                            seen_local[seen_key] = None
+                            while len(seen_local) > 2000:
+                                seen_local.popitem(last=False)
+
+                            if not await asyncio.to_thread(db.mark_sms_id_seen, seen_key):
                                 return
 
                             rng_code = str(item.get("range") or "").strip()
@@ -622,7 +629,9 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                         reply_markup=user_otp_inline_keyboard(final_otp or u_otp, added_tk=user_earn),
                                     )
                                     if req_info:
-                                        db.update_mk_request_status(int(req_info["request_id"]), "success")
+                                        asyncio.create_task(
+                                            asyncio.to_thread(db.update_mk_request_status, int(req_info["request_id"]), "success")
+                                        )
                                 except Exception as exc:
                                     logger.warning("Failed to deliver MiahSMS OTP to user %s: %s", owner_id, exc)
 
@@ -654,20 +663,21 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                 )
 
                             async with tg_sem:
-                                await asyncio.gather(_send_user(), _send_group(), asyncio.to_thread(_persist))
+                                await asyncio.gather(_send_user(), _send_group())
+                            asyncio.create_task(asyncio.to_thread(_persist))
 
                         await asyncio.gather(*(_process_item(it) for it in otps), return_exceptions=True)
 
                     if max_id > since_id:
                         since_id = max_id
-                        db.set_setting("miahsms_last_id", str(since_id))
+                        asyncio.create_task(asyncio.to_thread(db.set_setting, "miahsms_last_id", str(since_id)))
             except MiahSMSError as exc:
                 logger.warning("MiahSMS console error (%s): %s", exc.status_code, exc.message)
             except Exception as exc:
                 logger.exception("Unexpected MiahSMS console error: %s", exc)
 
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=0.8)
+            await asyncio.wait_for(stop_event.wait(), timeout=0.4)
         except asyncio.TimeoutError:
             pass
 
