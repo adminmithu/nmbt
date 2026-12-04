@@ -45,11 +45,11 @@ class _PgConnWrapper:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         try:
-            if exc_type is not None:
-                if self._dirty:
+            if not getattr(self._conn, "autocommit", False):
+                if exc_type is not None:
                     self._conn.rollback()
-            elif self._dirty:
-                self._conn.commit()
+                elif self._dirty:
+                    self._conn.commit()
         finally:
             self._pool.putconn(self._conn)
 
@@ -109,7 +109,7 @@ class BotDatabase:
                 self.database_url,
                 min_size=2,
                 max_size=15,
-                kwargs={"row_factory": _hybrid_row_factory},
+                kwargs={"row_factory": _hybrid_row_factory, "autocommit": True},
             )
         else:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -120,6 +120,7 @@ class BotDatabase:
         self._hidden_ranges_cache: tuple[float, set[str]] | None = None
         self._hidden_services_cache: tuple[float, set[str]] | None = None
         self._dynamic_ranges_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._custom_rates_cache: tuple[float, dict[str, float]] | None = None
         self._init_schema()
 
     def _connect(self) -> Any:
@@ -414,7 +415,7 @@ class BotDatabase:
     def get_setting(self, key: str, default: str = "") -> str:
         now_m = time.monotonic()
         cached = self._settings_cache.get(key)
-        if cached is not None and (now_m - cached[0]) < 15.0:
+        if cached is not None and (now_m - cached[0]) < 120.0:
             return cached[1]
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
@@ -1121,7 +1122,7 @@ class BotDatabase:
 
     def get_hidden_ranges(self) -> set[str]:
         now_m = time.monotonic()
-        if self._hidden_ranges_cache and (now_m - self._hidden_ranges_cache[0]) < 30.0:
+        if self._hidden_ranges_cache and (now_m - self._hidden_ranges_cache[0]) < 120.0:
             return set(self._hidden_ranges_cache[1])
         with self._connect() as conn:
             rows = conn.execute("SELECT range_code FROM hidden_ranges").fetchall()
@@ -1159,7 +1160,7 @@ class BotDatabase:
 
     def get_hidden_services(self) -> set[str]:
         now_m = time.monotonic()
-        if self._hidden_services_cache and (now_m - self._hidden_services_cache[0]) < 30.0:
+        if self._hidden_services_cache and (now_m - self._hidden_services_cache[0]) < 120.0:
             return set(self._hidden_services_cache[1])
         with self._connect() as conn:
             rows = conn.execute("SELECT service_name FROM hidden_services").fetchall()
@@ -1368,7 +1369,7 @@ class BotDatabase:
 
     def get_dynamic_ranges(self) -> list[dict[str, Any]]:
         now_m = time.monotonic()
-        if self._dynamic_ranges_cache and (now_m - self._dynamic_ranges_cache[0]) < 30.0:
+        if self._dynamic_ranges_cache and (now_m - self._dynamic_ranges_cache[0]) < 120.0:
             return list(self._dynamic_ranges_cache[1])
         with self._connect() as conn:
             rows = conn.execute(
@@ -1597,11 +1598,17 @@ class BotDatabase:
                     "INSERT INTO custom_user_rates (range_code, rate_bdt) VALUES (?, ?) ON CONFLICT(range_code) DO UPDATE SET rate_bdt = excluded.rate_bdt",
                     (code, round(float(rate_bdt), 4)),
                 )
+        self._custom_rates_cache = None
 
     def get_custom_user_rates(self) -> dict[str, float]:
+        now_m = time.monotonic()
+        if self._custom_rates_cache and (now_m - self._custom_rates_cache[0]) < 120.0:
+            return dict(self._custom_rates_cache[1])
         with self._connect() as conn:
             rows = conn.execute("SELECT range_code, rate_bdt FROM custom_user_rates").fetchall()
-        return {str(r["range_code"]): float(r["rate_bdt"]) for r in rows}
+        res = {str(r["range_code"]): float(r["rate_bdt"]) for r in rows}
+        self._custom_rates_cache = (now_m, res)
+        return dict(res)
 
     def get_effective_user_rate(self, range_code: str, default_half_bdt: float) -> float:
         rc = str(range_code or "").strip().upper()
