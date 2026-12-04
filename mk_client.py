@@ -20,13 +20,30 @@ class MKNetworkError(Exception):
         self.message = message
 
 
+def normalize_mk_base_url(url: str) -> str:
+    """Normalize an MK Network domain or API URL to its /api/v3/public base."""
+    u = str(url or "").strip().rstrip("/")
+    if not u:
+        return "https://v1mknetwork.com/api/v3/public"
+    if not u.startswith(("http://", "https://")):
+        u = f"https://{u}"
+    if "/api/" not in u:
+        u = f"{u}/api/v3/public"
+    return u
+
+
 class MKNetworkClient:
     """Wrapper for MK Network Developer API v3."""
 
     def __init__(self, client: httpx.AsyncClient) -> None:
         self.client = client
-        self.base_url = os.getenv("MK_API_BASE_URL", "https://mknetworkbd.com/api/v3/public").strip().rstrip("/")
+        raw = os.getenv("MK_API_BASE_URL", "https://v1mknetwork.com/api/v3/public").strip()
+        self.base_url = normalize_mk_base_url(raw)
         self.api_key = os.getenv("MK_API_KEY", "").strip()
+
+    def set_base_url(self, url: str) -> str:
+        self.base_url = normalize_mk_base_url(url)
+        return self.base_url
 
     @property
     def is_configured(self) -> bool:

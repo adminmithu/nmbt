@@ -344,6 +344,9 @@ class TelegramBotHandler:
         self.db = db
         self.client = client
         self.mk = MKNetworkClient(client)
+        saved_mk_url = self.db.get_setting("mk_api_base_url", "").strip()
+        if saved_mk_url:
+            self.mk.set_base_url(saved_mk_url)
         self.ivas = IVASClient(client)
         self.miahsms = MiahSMSClient(client)
         self.token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -357,7 +360,7 @@ class TelegramBotHandler:
         self.force_join_enabled = os.getenv("FORCE_JOIN_ENABLED", "true").strip().lower() in ("1", "true", "yes")
         self.bot_username = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
         self.mk_api_key = os.getenv("MK_API_KEY", "").strip()
-        self.mk_api_base = os.getenv("MK_API_BASE_URL", "https://mknetworkbd.com/api/v3/public").strip().rstrip("/")
+        self.mk_api_base = self.mk.base_url
         self._user_state: dict[int, str] = {}
         self._user_service: dict[int, str] = {}
         self._last_range: dict[int, str] = {}
@@ -662,6 +665,28 @@ class TelegramBotHandler:
             )
         return True
 
+    def _mk_domain_label(self) -> str:
+        url = self.mk.base_url.replace("https://", "").replace("http://", "")
+        return url.split("/", 1)[0] or "v1mknetwork.com"
+
+    def _admin_mk_url_keyboard(self) -> dict[str, Any]:
+        cur = self.mk.base_url
+        presets = [
+            ("v1mknetwork.com", "https://v1mknetwork.com/api/v3/public"),
+            ("mknetworkbd.com", "https://mknetworkbd.com/api/v3/public"),
+        ]
+        rows: list[list[dict[str, Any]]] = []
+        for label, url in presets:
+            active = cur == url
+            rows.append([{
+                "text": f"{'✅ ' if active else ''}{label}",
+                "callback_data": f"api_mk_preset:{label}",
+                "style": "success" if active else "primary",
+            }])
+        rows.append([{"text": "✏️ Custom MK URL", "callback_data": "api_mk_custom", "style": "primary"}])
+        rows.append([{"text": "⬅️ Back", "callback_data": "api_providers_back", "style": "danger"}])
+        return {"inline_keyboard": rows}
+
     def _admin_api_providers_keyboard(self) -> dict[str, Any]:
         mk_on = self._is_mk_enabled()
         iv_on = self._is_ivas_enabled()
@@ -677,7 +702,12 @@ class TelegramBotHandler:
                         "text": f"MK Network: {'ON' if mk_on else 'OFF'}{mk_cfg}",
                         "callback_data": "api_toggle:mk",
                         "style": "success" if mk_on else "danger",
-                    }
+                    },
+                    {
+                        "text": f"🌐 {self._mk_domain_label()}",
+                        "callback_data": "api_mk_url",
+                        "style": "primary",
+                    },
                 ],
                 [
                     {
@@ -1057,6 +1087,7 @@ class TelegramBotHandler:
                 "awaiting_dm_target",
                 "awaiting_dm_text",
                 "awaiting_delete_range",
+                "awaiting_mk_url",
                 "admin_hide_pick_service",
                 "admin_hide_toggle_country",
             ):
@@ -1161,6 +1192,19 @@ class TelegramBotHandler:
         if state == "awaiting_user_rate" and is_admin:
             self._user_state.pop(user_id, None)
             await self._process_user_rate(chat_id, text)
+            return
+
+        if state == "awaiting_mk_url" and is_admin:
+            self._user_state.pop(user_id, None)
+            new_url = self.mk.set_base_url(text)
+            self.mk_api_base = new_url
+            self.db.set_setting("mk_api_base_url", new_url)
+            self._mk_consecutive_failures = 0
+            await self.send_message(
+                chat_id,
+                f"✅ <b>MK Base URL updated:</b>\n<code>{html.escape(new_url)}</code>",
+                reply_markup=self._admin_kb(),
+            )
             return
 
         if state == "awaiting_bot_notice" and is_admin:
@@ -2157,6 +2201,58 @@ class TelegramBotHandler:
                 await self.answer_callback(cb_id, f"❌ MiahSMS Error: {info_msg}", show_alert=True)
             return
 
+        if data == "api_mk_url" and self._is_admin(user_id):
+            await self.answer_callback(cb_id)
+            if message_id:
+                await self.edit_message_text(
+                    chat_id,
+                    message_id,
+                    f"🌐 <b>Switch MK Network URL</b>\nCurrent: <code>{html.escape(self.mk.base_url)}</code>",
+                    reply_markup=self._admin_mk_url_keyboard(),
+                )
+            return
+
+        if data.startswith("api_mk_preset:") and self._is_admin(user_id):
+            dom = data.split(":", 1)[1]
+            new_url = self.mk.set_base_url(f"https://{dom}/api/v3/public")
+            self.mk_api_base = new_url
+            self.db.set_setting("mk_api_base_url", new_url)
+            self._mk_consecutive_failures = 0
+            await self.answer_callback(cb_id, f"✅ Switched to {dom}")
+            if message_id:
+                await self.edit_message_text(
+                    chat_id,
+                    message_id,
+                    f"🌐 <b>Switch MK Network URL</b>\nCurrent: <code>{html.escape(new_url)}</code>",
+                    reply_markup=self._admin_mk_url_keyboard(),
+                )
+            return
+
+        if data == "api_mk_custom" and self._is_admin(user_id):
+            self._user_state[user_id] = "awaiting_mk_url"
+            await self.answer_callback(cb_id)
+            await self.send_message(
+                chat_id,
+                (
+                    "✏️ <b>Enter Custom MK Network URL</b>\n\n"
+                    f"Current: <code>{html.escape(self.mk.base_url)}</code>\n"
+                    "Send new domain or URL (e.g. <code>https://v1mknetwork.com</code>):"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if data == "api_providers_back" and self._is_admin(user_id):
+            await self.answer_callback(cb_id)
+            if message_id:
+                await self.edit_message_text(
+                    chat_id,
+                    message_id,
+                    "🔌 <b>API Providers Control</b>\nTap any provider to turn it <b>ON</b> or <b>OFF</b>.",
+                    reply_markup=self._admin_api_providers_keyboard(),
+                )
+            return
+
         if data.startswith("wm_toggle:") and self._is_admin(user_id):
             method = data.split(":", 1)[1]
             if method in _WITHDRAW_METHODS:
@@ -2577,17 +2673,22 @@ class TelegramBotHandler:
                     )
                     return
 
-            loading_msg_id: int | None = None
+            loading_task: asyncio.Task[dict[str, Any] | None] | None = None
             if not edit_message_id:
-                loading_res = await self.send_message(
-                    chat_id,
-                    "⏳ <b>Getting your number...</b>",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                loading_task = asyncio.create_task(
+                    self.send_message(
+                        chat_id,
+                        "⏳ <b>Getting your number...</b>",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
                 )
-                loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
 
             target_range = await self._pick_mk_range(range_name, svc)
+            loading_msg_id: int | None = None
             if not target_range:
+                if loading_task:
+                    loading_res = await loading_task
+                    loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
                 if loading_msg_id:
                     await self.edit_message_text(chat_id, loading_msg_id, "⚠️ No active range found right now. Please try again later.")
                 else:
@@ -2611,6 +2712,9 @@ class TelegramBotHandler:
                 return MKNetworkError(500, "Failed to reserve")
 
             batch_results = await asyncio.gather(*(_reserve_one() for _ in range(user_limit)))
+            if loading_task:
+                loading_res = await loading_task
+                loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
             success_items = [r for r in batch_results if isinstance(r, dict)]
             if not success_items:
                 first_err = next((r for r in batch_results if isinstance(r, MKNetworkError)), None)
@@ -2757,17 +2861,22 @@ class TelegramBotHandler:
                     )
                     return
 
-            loading_msg_id = None
+            loading_task_ms: asyncio.Task[dict[str, Any] | None] | None = None
             if not edit_message_id:
-                loading_res = await self.send_message(
-                    chat_id,
-                    "⏳ <b>Getting your number...</b>",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                loading_task_ms = asyncio.create_task(
+                    self.send_message(
+                        chat_id,
+                        "⏳ <b>Getting your number...</b>",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
                 )
-                loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
 
             target_range = await self._pick_miahsms_range(range_name, svc)
+            loading_msg_id = None
             if not target_range:
+                if loading_task_ms:
+                    loading_res = await loading_task_ms
+                    loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
                 if loading_msg_id:
                     await self.edit_message_text(chat_id, loading_msg_id, "⚠️ No active range found right now. Please try again later.")
                 else:
@@ -2786,6 +2895,9 @@ class TelegramBotHandler:
                         return exc
 
             batch_results = await asyncio.gather(*(_reserve_ms() for _ in range(user_limit)))
+            if loading_task_ms:
+                loading_res = await loading_task_ms
+                loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
             success_items = [r for r in batch_results if isinstance(r, dict)]
             if not success_items:
                 first_err = next((r for r in batch_results if isinstance(r, MiahSMSError)), None)
