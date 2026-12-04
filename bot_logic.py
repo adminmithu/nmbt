@@ -28,6 +28,7 @@ from mk_catalog import (
     get_default_user_rate,
 )
 from ivas_client import IVASClient, IVASError
+from miahsms_client import MiahSMSClient, MiahSMSError
 from mk_client import MKNetworkClient, MKNetworkError
 
 logger = logging.getLogger("mk-telegram-bot")
@@ -338,6 +339,7 @@ class TelegramBotHandler:
         self.client = client
         self.mk = MKNetworkClient(client)
         self.ivas = IVASClient(client)
+        self.miahsms = MiahSMSClient(client)
         self.token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.admin_ids = _parse_admin_ids(os.getenv("ADMIN_IDS", ""))
         self.support_contact = os.getenv("SUPPORT_CONTACT", "@YourSupportUsername").strip()
@@ -620,11 +622,17 @@ class TelegramBotHandler:
         default_val = "on" if self.ivas.is_configured else "off"
         return self.ivas.is_configured and self.db.get_setting("api_ivas_enabled", default_val) != "off"
 
+    def _is_miahsms_enabled(self) -> bool:
+        default_val = "on" if self.miahsms.is_configured else "off"
+        return self.miahsms.is_configured and self.db.get_setting("api_miahsms_enabled", default_val) != "off"
+
     def _admin_api_providers_keyboard(self) -> dict[str, Any]:
         mk_on = self._is_mk_enabled()
         iv_on = self._is_ivas_enabled()
+        ms_on = self._is_miahsms_enabled()
         mk_cfg = "" if self.mk.is_configured else " (No Key)"
         iv_cfg = "" if self.ivas.is_configured else " (No Key)"
+        ms_cfg = "" if self.miahsms.is_configured else " (No Key)"
         return {
             "inline_keyboard": [
                 [
@@ -636,6 +644,13 @@ class TelegramBotHandler:
                 ],
                 [
                     {
+                        "text": f"MiahSMS: {'ON' if ms_on else 'OFF'}{ms_cfg}",
+                        "callback_data": "api_toggle:miahsms",
+                        "style": "success" if ms_on else "danger",
+                    }
+                ],
+                [
+                    {
                         "text": f"IVAS SMS: {'ON' if iv_on else 'OFF'}{iv_cfg}",
                         "callback_data": "api_toggle:ivas",
                         "style": "success" if iv_on else "danger",
@@ -643,13 +658,74 @@ class TelegramBotHandler:
                 ],
                 [
                     {
+                        "text": "🔄 Sync MiahSMS",
+                        "callback_data": "api_test:miahsms",
+                        "style": "primary",
+                    },
+                    {
                         "text": "🔄 Sync IVAS",
                         "callback_data": "api_test:ivas",
                         "style": "primary",
-                    }
+                    },
                 ],
             ]
         }
+
+    async def sync_miahsms_ranges(self) -> tuple[int, str]:
+        """Pull live services & ranges from MiahSMS /api/liveaccess into dynamic_ranges."""
+        if not self.miahsms.is_configured:
+            return 0, "MIAHSMS_API_KEY not set"
+        try:
+            acc = await self.miahsms.live_access()
+        except MiahSMSError as exc:
+            return 0, f"{exc.status_code}: {exc.message}"
+
+        services = acc.get("services") or []
+        console_countries: dict[str, str] = {}
+        hot_ranges: set[str] = set()
+        try:
+            con = await self.miahsms.live_console(since=0, limit=100)
+            for row in (con.get("data") or {}).get("otps") or []:
+                if row.get("hidden"):
+                    continue
+                rng_c = str(row.get("range") or "").strip().upper()
+                cty_c = str(row.get("country") or "").strip()
+                if rng_c:
+                    hot_ranges.add(rng_c)
+                    if cty_c:
+                        console_countries[rng_c] = cty_c
+        except MiahSMSError:
+            pass
+
+        by_range: dict[str, set[str]] = {}
+        for svc_obj in services:
+            sid = str(svc_obj.get("sid") or "").strip()
+            if not sid:
+                continue
+            for raw_rng in svc_obj.get("ranges") or []:
+                rng = str(raw_rng or "").strip().upper()
+                if rng:
+                    by_range.setdefault(rng, set()).add(sid)
+
+        if not by_range:
+            return 0, "No live ranges returned"
+
+        items: list[dict[str, Any]] = []
+        for rng, svcs in by_range.items():
+            clean_digits = "".join(ch for ch in rng if ch.isdigit())
+            country = console_countries.get(rng) or ""
+            if not country:
+                _, disp = format_country_with_flag("", clean_digits or rng)
+                country = disp
+            items.append({
+                "range": rng,
+                "country": country,
+                "services": sorted(svcs),
+                "health": "excellent" if rng in hot_ranges else "good",
+            })
+
+        self.db.sync_mk_ranges(items)
+        return len(items), f"synced {len(items)} ranges"
 
     async def sync_ivas_numbers(self) -> tuple[int, str]:
         """Pull assigned numbers from IVAS GET /numbers into local numbers pool."""
@@ -1242,7 +1318,10 @@ class TelegramBotHandler:
         if state == "choosing_service":
             hidden_services = self.db.get_hidden_services()
             dyn_rows = self.db.get_dynamic_ranges()
-            inc_mk = self._is_mk_enabled()
+            if not dyn_rows and self._is_miahsms_enabled() and not self._is_mk_enabled():
+                await self.sync_miahsms_ranges()
+                dyn_rows = self.db.get_dynamic_ranges()
+            inc_mk = self._is_mk_enabled() or self._is_miahsms_enabled()
             if text in get_all_services(dyn_rows) and text not in hidden_services:
                 hidden_ranges = self.db.get_hidden_ranges()
                 visible = [
@@ -1331,7 +1410,7 @@ class TelegramBotHandler:
                 "⚠️ That country is unavailable or hidden. Please choose from the buttons below:",
                 reply_markup=service_countries_keyboard(
                     svc, hidden_ranges, dynamic_rows=dyn_rows,
-                    include_mk=self._is_mk_enabled(),
+                    include_mk=self._is_mk_enabled() or self._is_miahsms_enabled(),
                 ),
             )
             return
@@ -1348,6 +1427,9 @@ class TelegramBotHandler:
         if text in ("𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "Get Number", "/number"):
             hidden_services = self.db.get_hidden_services()
             dyn_rows = self.db.get_dynamic_ranges()
+            if not dyn_rows and self._is_miahsms_enabled() and not self._is_mk_enabled():
+                await self.sync_miahsms_ranges()
+                dyn_rows = self.db.get_dynamic_ranges()
             self._user_state[user_id] = "choosing_service"
             notice = self._get_bot_notice()
             svc_prompt = "📱 <b>Select a Service:</b>\nChoose which service you want to receive OTP for:"
@@ -1879,6 +1961,17 @@ class TelegramBotHandler:
                 new_val = "off" if self._is_mk_enabled() else "on"
                 self.db.set_setting("api_mk_enabled", new_val)
                 await self.answer_callback(cb_id, f"MK Network: {new_val.upper()}")
+            elif prov == "miahsms":
+                if not self.miahsms.is_configured:
+                    await self.answer_callback(cb_id, "⚠️ Set MIAHSMS_API_KEY in Render Environment first!", show_alert=True)
+                    return
+                new_val = "off" if self._is_miahsms_enabled() else "on"
+                self.db.set_setting("api_miahsms_enabled", new_val)
+                if new_val == "on":
+                    cnt, info_msg = await self.sync_miahsms_ranges()
+                    await self.answer_callback(cb_id, f"MiahSMS ON ({info_msg})", show_alert=True)
+                else:
+                    await self.answer_callback(cb_id, "MiahSMS: OFF")
             elif prov == "ivas":
                 if not self.ivas.is_configured:
                     await self.answer_callback(cb_id, "⚠️ Set IVAS_API_KEY in Render Environment first!", show_alert=True)
@@ -1916,6 +2009,14 @@ class TelegramBotHandler:
                 await self.answer_callback(cb_id, f"✅ IVAS OK! {info_msg}", show_alert=True)
             else:
                 await self.answer_callback(cb_id, f"❌ IVAS Error: {info_msg}", show_alert=True)
+            return
+
+        if data == "api_test:miahsms" and self._is_admin(user_id):
+            cnt, info_msg = await self.sync_miahsms_ranges()
+            if cnt > 0:
+                await self.answer_callback(cb_id, f"✅ MiahSMS OK! {info_msg}", show_alert=True)
+            else:
+                await self.answer_callback(cb_id, f"❌ MiahSMS Error: {info_msg}", show_alert=True)
             return
 
         if data.startswith("wm_toggle:") and self._is_admin(user_id):
@@ -2253,6 +2354,44 @@ class TelegramBotHandler:
             pass
         return None
 
+    async def _pick_miahsms_range(self, range_hint: str | None, service_name: str | None) -> str | None:
+        """Resolve a MiahSMS range code (e.g. 26134XXX) from hint, dynamic_ranges, or /api/liveaccess."""
+        if range_hint:
+            cleaned = range_hint.strip()
+            if sum(ch.isdigit() for ch in cleaned) >= 4:
+                up = cleaned.upper()
+                return up if up.endswith("XXX") else f"{up}XXX"
+            dyn = self.db.get_dynamic_ranges()
+            cat = find_country_by_label(cleaned, dynamic_rows=dyn)
+            if cat and cat.range_code:
+                up = cat.range_code.strip().upper()
+                return up if up.endswith("XXX") else f"{up}XXX"
+            for row in dyn:
+                if row.get("is_active") and cleaned.lower() in str(row.get("country") or "").lower():
+                    up = str(row["range_code"]).strip().upper()
+                    return up if up.endswith("XXX") else f"{up}XXX"
+
+        svc_q = (service_name or "").strip().lower()
+        for row in self.db.get_dynamic_ranges():
+            if not row.get("is_active"):
+                continue
+            svcs = str(row.get("services") or "").lower()
+            if not svc_q or svc_q == "any service" or svc_q == "all platforms" or svc_q in svcs:
+                up = str(row["range_code"]).strip().upper()
+                return up if up.endswith("XXX") else f"{up}XXX"
+
+        try:
+            acc = await self.miahsms.live_access()
+            for svc_obj in acc.get("services") or []:
+                sid = str(svc_obj.get("sid") or "").strip().lower()
+                if not svc_q or svc_q in ("any service", "all platforms") or svc_q == sid:
+                    ranges = svc_obj.get("ranges") or []
+                    if ranges:
+                        return str(ranges[0]).strip().upper()
+        except MiahSMSError:
+            pass
+        return None
+
     async def _assign_and_reply(
         self,
         chat_id: int,
@@ -2414,6 +2553,156 @@ class TelegramBotHandler:
             batch_rows = [
                 (req_id, user_id, full_num, cty, target_range, svc, exp, card_msg_id, "mk")
                 for req_id, full_num, cty, exp in allocated
+            ]
+            asyncio.create_task(asyncio.to_thread(self.db.save_mk_requests_batch, batch_rows))
+            return
+
+        if self._is_miahsms_enabled():
+            user_limit = self.db.get_user_number_limit(user_id)
+            if not is_admin:
+                rem = self._check_cooldown(user_id, seconds=1.0)
+                if rem > 0:
+                    await self.send_message(
+                        chat_id,
+                        f"⏳ Please wait <b>{int(rem) + 1}s</b> before requesting another number.",
+                    )
+                    return
+
+            if not changed and range_name is None and service_name is None:
+                existing = self.db.get_latest_mk_request_for_user(user_id)
+                if existing:
+                    cc_removed = self._user_cc_removed.get(user_id, False)
+                    _, c_disp = format_country_with_flag(existing["country"], existing["number"])
+                    await self.send_message(
+                        chat_id,
+                        (
+                            f"📱 <b>Service:</b> {html.escape(svc)}\n"
+                            f"🌍 <b>Country:</b> {html.escape(c_disp)}\n"
+                            "⏰ <b>Number validity:</b> 15 minutes. All OTPs received within 15 minutes "
+                            "will be sent to your inbox.\n\n"
+                            "<b>ACTIVE NUMBER</b>"
+                        ),
+                        reply_markup=number_card_inline_keyboard(
+                            service_name=svc,
+                            numbers=[existing["number"]],
+                            cc_removed=cc_removed,
+                            otp_group_url=self.otp_group_url,
+                            country=existing["country"],
+                        ),
+                    )
+                    return
+
+            loading_msg_id = None
+            if not edit_message_id:
+                loading_res = await self.send_message(
+                    chat_id,
+                    "⏳ <b>Getting your number...</b>",
+                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                )
+                loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
+
+            target_range = await self._pick_miahsms_range(range_name, svc)
+            if not target_range:
+                if loading_msg_id:
+                    await self.edit_message_text(chat_id, loading_msg_id, "⚠️ No active range found right now. Please try again later.")
+                else:
+                    await self.send_message(
+                        chat_id,
+                        "⚠️ No active range found right now. Please try again later.",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
+                return
+
+            async def _reserve_ms() -> dict[str, Any] | MiahSMSError:
+                async with self._mk_reserve_sem:
+                    try:
+                        return await self.miahsms.get_number(target_range)
+                    except MiahSMSError as exc:
+                        return exc
+
+            batch_results = await asyncio.gather(*(_reserve_ms() for _ in range(user_limit)))
+            success_items = [r for r in batch_results if isinstance(r, dict)]
+            if not success_items:
+                first_err = next((r for r in batch_results if isinstance(r, MiahSMSError)), None)
+                err_msg = (
+                    f"⚠️ MiahSMS ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
+                    if (is_admin and first_err)
+                    else "⚠️ No numbers available for this country right now. Please try another country."
+                )
+                if loading_msg_id:
+                    await self.edit_message_text(chat_id, loading_msg_id, err_msg)
+                else:
+                    await self.send_message(
+                        chat_id,
+                        err_msg,
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
+                return
+
+            base_req_id = int(time.time() * 1000) * 100
+            exp_iso = (
+                datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=15)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            allocated_ms: list[tuple[int, str, str, str]] = []
+            for idx, res in enumerate(success_items):
+                full_num = str(res.get("no_plus_number") or res.get("full_number") or "").lstrip("+")
+                cty = str(res.get("country") or target_range)
+                if full_num:
+                    allocated_ms.append((base_req_id + idx, full_num, cty, exp_iso))
+
+            if not allocated_ms:
+                if loading_msg_id:
+                    await self.edit_message_text(chat_id, loading_msg_id, "⚠️ Could not reserve numbers right now. Please try again.")
+                else:
+                    await self.send_message(
+                        chat_id,
+                        "⚠️ Could not reserve numbers right now. Please try again.",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
+                return
+
+            country = allocated_ms[0][2]
+            nums_only = [a[1] for a in allocated_ms]
+            cc_removed = self._user_cc_removed.get(user_id, False)
+            _, c_disp = format_country_with_flag(country, nums_only[0])
+            card_text = (
+                f"📱 <b>Service:</b> {html.escape(svc)}\n"
+                f"🌍 <b>Country:</b> {html.escape(c_disp)}\n"
+                "⏰ <b>Number validity:</b> 15 minutes. All OTPs received within 15 minutes "
+                "will be sent to your inbox.\n\n"
+                "<b>NEW NUMBER</b>"
+            )
+            card_markup = number_card_inline_keyboard(
+                service_name=svc,
+                numbers=nums_only,
+                cc_removed=cc_removed,
+                otp_group_url=self.otp_group_url,
+                country=country,
+            )
+            if edit_message_id:
+                await self.edit_message_text(chat_id, edit_message_id, card_text, reply_markup=card_markup)
+                card_msg_id = edit_message_id
+            else:
+                if loading_msg_id:
+                    _, sent_res = await asyncio.gather(
+                        self.edit_message_text(chat_id, loading_msg_id, "✅ <b>Number Ready</b>"),
+                        self.send_message(chat_id, card_text, reply_markup=card_markup),
+                    )
+                else:
+                    _, sent_res = await asyncio.gather(
+                        self.send_message(
+                            chat_id,
+                            "✅ <b>Number Ready</b>",
+                            reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        ),
+                        self.send_message(chat_id, card_text, reply_markup=card_markup),
+                    )
+                card_msg_id = int((sent_res or {}).get("result", {}).get("message_id") or 0)
+
+            self._last_range[user_id] = target_range
+            batch_rows = [
+                (req_id, user_id, full_num, cty, target_range, svc, exp, card_msg_id, "miahsms")
+                for req_id, full_num, cty, exp in allocated_ms
             ]
             asyncio.create_task(asyncio.to_thread(self.db.save_mk_requests_batch, batch_rows))
             return

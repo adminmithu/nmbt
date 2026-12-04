@@ -25,6 +25,10 @@ services:
         sync: false
       - key: MK_API_BASE_URL
         value: https://mknetworkbd.com/api/v3/public
+      - key: MIAHSMS_API_KEY
+        sync: false
+      - key: MIAHSMS_API_BASE_URL
+        value: https://miahsms.com/bot
       - key: MK_POLL_INTERVAL_SECONDS
         value: "1.0"
       - key: AUTO_REMOVE_UNUSED_MINUTES

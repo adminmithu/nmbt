@@ -27,6 +27,7 @@ from formatter import (
     format_user_otp_message,
 )
 from ivas_client import IVASError
+from miahsms_client import MiahSMSError
 from mk_catalog import country_for_range, format_country_with_flag, get_default_user_rate, get_rate_for_number
 from mk_client import MKNetworkError
 
@@ -503,6 +504,152 @@ async def _ivas_sync_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) ->
             pass
 
 
+async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
+    """Poll MiahSMS /api/live-console incrementally (1.5s) for instant user OTPs & OTP Group forwarding,
+    and refresh /api/liveaccess ranges every 60s."""
+    thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
+    tg_sem = asyncio.Semaphore(25)
+    last_access_sync = 0.0
+    since_raw = db.get_setting("miahsms_last_id", "").strip()
+    since_id = int(since_raw) if since_raw.isdigit() else None
+
+    while not stop_event.is_set():
+        if bot._is_miahsms_enabled():
+            now_m = asyncio.get_running_loop().time()
+            if (now_m - last_access_sync) >= 60.0:
+                try:
+                    await bot.sync_miahsms_ranges()
+                except Exception as exc:
+                    logger.warning("MiahSMS liveaccess sync error: %s", exc)
+                last_access_sync = now_m
+
+            try:
+                if since_id is None:
+                    init_res = await bot.miahsms.live_console(since=0, limit=55)
+                    init_max = int((init_res.get("data") or {}).get("max_id") or 0)
+                    since_id = init_max
+                    db.set_setting("miahsms_last_id", str(since_id))
+                else:
+                    res = await bot.miahsms.live_console(since=since_id, limit=100)
+                    data = res.get("data") or {}
+                    max_id = int(data.get("max_id") or since_id)
+                    otps = data.get("otps") or []
+
+                    if otps:
+                        active_reqs = await asyncio.to_thread(db.get_active_mk_requests)
+                        num_to_req: dict[str, dict[str, Any]] = {}
+                        for r in active_reqs:
+                            if (r.get("provider") or "mk") == "miahsms":
+                                num_to_req[str(r["number"]).lstrip("+")] = r
+
+                        async def _process_item(item: dict[str, Any]) -> None:
+                            if item.get("hidden"):
+                                return
+                            svc = str(item.get("platform") or "Service").strip()
+                            if svc == "***":
+                                return
+                            num = str(item.get("number") or "").strip().lstrip("+")
+                            otp_code = str(item.get("otp") or "").strip()
+                            msg_txt = str(item.get("message") or "").strip()
+                            if not num or (not otp_code and not msg_txt):
+                                return
+
+                            otp_id = str(item.get("otp_id") or item.get("id") or f"{num}:{otp_code}:{msg_txt[:30]}")
+                            if not await asyncio.to_thread(db.mark_sms_id_seen, f"miahsms:{otp_id}"):
+                                return
+
+                            rng_code = str(item.get("range") or "").strip()
+                            country = str(item.get("country") or rng_code or "Unknown").strip()
+                            final_otp = otp_code or extract_otp(msg_txt)
+                            payload = {
+                                "source": svc,
+                                "number": num,
+                                "range_name": country,
+                                "message": msg_txt or final_otp or "",
+                            }
+
+                            req_info = num_to_req.get(num)
+                            rate_bdt, rate_usd = get_rate_for_number(rng_code, num)
+                            owner_id: int | None = None
+                            user_earn = 0.0
+                            if req_info:
+                                owner_id = int(req_info["user_id"])
+                                global_pct_raw = db.get_setting("global_rate_pct", "off").strip().lower()
+                                if global_pct_raw not in ("", "off"):
+                                    try:
+                                        default_user_bdt = round(rate_bdt * float(global_pct_raw) / 100.0, 2)
+                                    except ValueError:
+                                        default_user_bdt = get_default_user_rate(rng_code, num)
+                                else:
+                                    default_user_bdt = get_default_user_rate(rng_code, num)
+                                base_earn = db.get_effective_user_rate(rng_code, default_user_bdt)
+                                user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
+                                if not req_info.get("service_name") or req_info.get("service_name") == "Any Service":
+                                    pass
+                                else:
+                                    payload["source"] = str(req_info["service_name"])
+
+                            async def _send_user() -> None:
+                                if owner_id is None:
+                                    return
+                                try:
+                                    user_text, u_otp = format_user_otp_message(payload)
+                                    await bot.send_message(
+                                        owner_id,
+                                        user_text,
+                                        reply_markup=user_otp_inline_keyboard(final_otp or u_otp, added_tk=user_earn),
+                                    )
+                                    if req_info:
+                                        db.update_mk_request_status(int(req_info["request_id"]), "success")
+                                except Exception as exc:
+                                    logger.warning("Failed to deliver MiahSMS OTP to user %s: %s", owner_id, exc)
+
+                            async def _send_group() -> None:
+                                if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+                                    try:
+                                        group_text, g_otp = format_otp_group_message(payload)
+                                        await bot.send_message(
+                                            TELEGRAM_LOG_CHAT_ID,
+                                            group_text,
+                                            reply_markup=otp_group_inline_keyboard(final_otp or g_otp, bot.bot_username),
+                                            message_thread_id=thread_id,
+                                        )
+                                    except Exception as exc:
+                                        logger.warning("Failed to forward MiahSMS OTP to group: %s", exc)
+
+                            def _persist() -> None:
+                                db.save_message(
+                                    number=num,
+                                    source=payload["source"],
+                                    message=msg_txt or f"OTP: {final_otp or ''}",
+                                    otp=final_otp,
+                                    received_at=str(item.get("time") or ""),
+                                    range_name=country,
+                                    rate_bdt=rate_bdt,
+                                    rate_usd=rate_usd,
+                                    user_id=owner_id,
+                                    user_earned_bdt=user_earn,
+                                )
+
+                            async with tg_sem:
+                                await asyncio.gather(_send_user(), _send_group(), asyncio.to_thread(_persist))
+
+                        await asyncio.gather(*(_process_item(it) for it in otps), return_exceptions=True)
+
+                    if max_id > since_id:
+                        since_id = max_id
+                        db.set_setting("miahsms_last_id", str(since_id))
+            except MiahSMSError as exc:
+                logger.warning("MiahSMS console error (%s): %s", exc.status_code, exc.message)
+            except Exception as exc:
+                logger.exception("Unexpected MiahSMS console error: %s", exc)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=1.5)
+        except asyncio.TimeoutError:
+            pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if not TELEGRAM_BOT_TOKEN:
@@ -555,16 +702,17 @@ async def lifespan(app: FastAPI):
         radar_task = asyncio.create_task(_supervise("mk_radar_forward", lambda: _mk_radar_forward_loop(bot, stop_event)))
         daily_report_task = asyncio.create_task(_supervise("daily_midnight_report", lambda: _daily_midnight_report_loop(bot, stop_event)))
         ivas_task = asyncio.create_task(_supervise("ivas_sync", lambda: _ivas_sync_loop(bot, stop_event)))
-        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task):
+        miahsms_task = asyncio.create_task(_supervise("miahsms_console", lambda: _miahsms_console_loop(bot, stop_event)))
+        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task):
             task.add_done_callback(_on_task_done)
 
         try:
             yield
         finally:
             stop_event.set()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task):
                 task.cancel()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task):
                 try:
                     await task
                 except asyncio.CancelledError:
