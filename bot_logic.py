@@ -288,6 +288,7 @@ def admin_panel_keyboard(
     otp_group_on: bool = True,
     radar_feed_on: bool = True,
     hot_post_on: bool = True,
+    dead_guard_on: bool = True,
 ) -> dict[str, Any]:
     maint_btn = (
         {"text": "Maintenance: ON", "style": "danger"}
@@ -309,10 +310,16 @@ def admin_panel_keyboard(
         if hot_post_on
         else {"text": "Hot Post: OFF", "style": "danger"}
     )
+    dead_btn = (
+        {"text": "Dead Guard: ON", "style": "success"}
+        if dead_guard_on
+        else {"text": "Dead Guard: OFF", "style": "danger"}
+    )
     return {
         "keyboard": [
             [{"text": "Stats", "style": "primary"}, {"text": "Daily OTPs", "style": "primary"}],
-            [{"text": "Today Profit", "style": "primary"}, {"text": "Withdraw History", "style": "primary"}],
+            [{"text": "Today Profit", "style": "primary"}, {"text": "Success Rate %", "style": "primary"}],
+            [{"text": "Withdraw History", "style": "primary"}, dead_btn],
             [{"text": "Users List", "style": "primary"}, {"text": "Top Users", "style": "primary"}],
             [{"text": "All User IDs", "style": "primary"}, {"text": "User Balance", "style": "success"}],
             [{"text": "Send Message", "style": "success"}, {"text": "Logs", "style": "primary"}],
@@ -638,6 +645,9 @@ class TelegramBotHandler:
     def _is_hot_post_enabled(self) -> bool:
         return self.db.get_setting("hot_post_enabled", "on") != "off"
 
+    def _is_dead_guard_enabled(self) -> bool:
+        return self.db.get_setting("dead_guard_enabled", "on") != "off"
+
     def _is_mk_enabled(self) -> bool:
         return self.mk.is_configured and self.db.get_setting("api_mk_enabled", "off") == "on"
 
@@ -952,6 +962,7 @@ class TelegramBotHandler:
             self._is_otp_group_enabled(),
             self._is_radar_feed_enabled(),
             self._is_hot_post_enabled(),
+            self._is_dead_guard_enabled(),
         )
 
     def build_hot_countries_card(self) -> tuple[str, dict[str, Any] | None] | None:
@@ -1587,7 +1598,7 @@ class TelegramBotHandler:
                         for s in stock:
                             rname = str(s["range_name"])
                             avail = int(s["avail"])
-                            row.append({"text": f"{rname} ({avail})", "style": "primary"})
+                            row.append({"text": f"{rname} 🔸 ({avail})", "style": "primary"})
                             if len(row) == 2:
                                 rows.append(row)
                                 row = []
@@ -1610,18 +1621,35 @@ class TelegramBotHandler:
                 self._user_service[user_id] = text
                 self._user_state[user_id] = "choosing_service_country"
                 hot_ranges = await self._get_hot_ranges(text)
+                kb = service_countries_keyboard(
+                    text, hidden_ranges, hot_ranges, dyn_rows,
+                    include_mk=inc_mk,
+                    include_miahsms=inc_ms,
+                    include_stex=inc_sx,
+                )
+                if self._is_ivas_enabled():
+                    ivas_stock = [r for r in self.db.list_all_ranges_stock() if int(r.get("avail") or 0) > 0]
+                    if ivas_stock:
+                        kb_rows = kb["keyboard"][:-1]
+                        iv_row: list[dict[str, str]] = []
+                        for s in ivas_stock:
+                            rname = str(s["range_name"])
+                            avail = int(s["avail"])
+                            iv_row.append({"text": f"{rname} 🔸 ({avail})", "style": "primary"})
+                            if len(iv_row) == 2:
+                                kb_rows.append(iv_row)
+                                iv_row = []
+                        if iv_row:
+                            kb_rows.append(iv_row)
+                        kb_rows.append([{"text": "Back to Menu", "style": "danger"}])
+                        kb["keyboard"] = kb_rows
                 await self.send_message(
                     chat_id,
                     (
                         f"🌍 <b>{html.escape(text)} — Select a Country:</b>\n"
                         "<i>🔥 = Active live OTPs / Excellent right now</i>"
                     ),
-                    reply_markup=service_countries_keyboard(
-                        text, hidden_ranges, hot_ranges, dyn_rows,
-                        include_mk=inc_mk,
-                        include_miahsms=inc_ms,
-                        include_stex=inc_sx,
-                    ),
+                    reply_markup=kb,
                 )
                 return
 
@@ -1646,7 +1674,7 @@ class TelegramBotHandler:
                 await self._assign_and_reply(
                     chat_id,
                     user_id,
-                    range_name=m_pool.group(1).strip(),
+                    range_name=f"IV:{m_pool.group(1).replace('🔸', '').strip()}",
                     service_name=svc,
                     changed=True,
                 )
@@ -2118,6 +2146,20 @@ class TelegramBotHandler:
                 f"🔥 Auto 30-min Hot Countries Post is now <b>{new_val.upper()}</b>.",
                 reply_markup=self._admin_kb(),
             )
+            return
+
+        if text in ("Dead Guard: ON", "Dead Guard: OFF") and is_admin:
+            new_val = "off" if self._is_dead_guard_enabled() else "on"
+            self.db.set_setting("dead_guard_enabled", new_val)
+            await self.send_message(
+                chat_id,
+                f"🧹 Dead Range Auto-Hide is now <b>{new_val.upper()}</b> (auto-hides ranges with 35+ numbers &amp; 0 OTPs).",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        if text == "Success Rate %" and is_admin:
+            await self._handle_success_rates(chat_id)
             return
 
         if text == "Restart Bot" and is_admin:
@@ -2776,6 +2818,9 @@ class TelegramBotHandler:
                 range_name = range_name[3:]
             elif range_name.startswith("MS:"):
                 forced_provider = "miahsms"
+                range_name = range_name[3:]
+            elif range_name.startswith("IV:"):
+                forced_provider = "ivas"
                 range_name = range_name[3:]
 
         if self._is_mk_enabled() and forced_provider is None:
@@ -4896,6 +4941,35 @@ class TelegramBotHandler:
             parts.append(f"{hours}h")
         parts.append(f"{mins}m {secs}s")
         return " ".join(parts)
+
+    async def _handle_success_rates(self, chat_id: int) -> None:
+        rows = self.db.get_country_success_rates(hours=24, limit=25)
+        if not rows:
+            await self.send_message(
+                chat_id,
+                "📈 <b>Country Success Rate (Last 24h)</b>\n\nNo number requests recorded in the last 24 hours.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+        prov_icon = {"mk": "⚡", "miahsms": "🔹", "stex": "💠", "ivas": "🔸"}
+        lines = [
+            "📈 <b>Country Success Rate (Last 24h)</b>",
+            "<i>⚡MK | 🔹MiahSMS | 💠StexSMS | 🔸IVAS</i>\n",
+        ]
+        for r in rows:
+            pct = float(r["rate_pct"])
+            dot = "🟢" if pct >= 30.0 else ("🟡" if pct >= 10.0 else "🔴")
+            p_ic = prov_icon.get(str(r["provider"]).lower(), "⚡")
+            flag, c_disp = format_country_with_flag(r["country"], r["range_code"])
+            lines.append(
+                f"{dot} {p_ic} {html.escape(c_disp)} (<code>{html.escape(r['range_code'])}</code>) — "
+                f"<b>{pct:g}%</b> ({r['otps']}/{r['taken']})"
+            )
+        await self.send_message(
+            chat_id,
+            "\n".join(lines),
+            reply_markup=self._admin_kb(),
+        )
 
     async def _handle_stats(self, chat_id: int) -> None:
         stats = self.db.get_stats()

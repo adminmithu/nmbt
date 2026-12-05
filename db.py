@@ -1706,3 +1706,74 @@ class BotDatabase:
             "month_paid_bdt": round(float(row["month_paid_bdt"] or 0.0), 2) if row else 0.0,
             "all_paid_bdt": round(float(row["all_paid_bdt"] or 0.0), 2) if row else 0.0,
         }
+
+    def get_country_success_rates(self, hours: int = 24, limit: int = 25) -> list[dict[str, Any]]:
+        """Return per-range taken count, OTP success count, and conversion % for the last N hours."""
+        cutoff = int(time.time()) - (hours * 3600)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT range_code,
+                       MAX(country) AS country,
+                       MAX(provider) AS provider,
+                       COUNT(*) AS taken,
+                       SUM(CASE WHEN status IN ('success', 'multiple') THEN 1 ELSE 0 END) AS otps
+                FROM mk_requests
+                WHERE created_at >= ? AND range_code != ''
+                GROUP BY range_code
+                ORDER BY taken DESC, otps DESC
+                LIMIT ?
+                """,
+                (cutoff, limit),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            taken = int(r["taken"] or 0)
+            otps = int(r["otps"] or 0)
+            pct = round((otps * 100.0 / taken), 1) if taken > 0 else 0.0
+            out.append({
+                "range_code": str(r["range_code"]),
+                "country": str(r["country"] or r["range_code"]),
+                "provider": str(r["provider"] or "mk"),
+                "taken": taken,
+                "otps": otps,
+                "rate_pct": pct,
+            })
+        return out
+
+    def find_dead_ranges(self, min_taken: int = 35, hours: int = 12) -> list[dict[str, Any]]:
+        """Return unhidden ranges that have >= min_taken numbers with 0 OTPs in the last N hours."""
+        cutoff = int(time.time()) - (hours * 3600)
+        hidden = self.get_hidden_ranges()
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT range_code,
+                       MAX(country) AS country,
+                       MAX(provider) AS provider,
+                       COUNT(*) AS taken,
+                       SUM(CASE WHEN status IN ('success', 'multiple') THEN 1 ELSE 0 END) AS otps
+                FROM mk_requests
+                WHERE created_at >= ? AND range_code != ''
+                GROUP BY range_code
+                HAVING COUNT(*) >= ?
+                   AND SUM(CASE WHEN status IN ('success', 'multiple') THEN 1 ELSE 0 END) = 0
+                """,
+                (cutoff, min_taken),
+            ).fetchall()
+        dead: list[dict[str, Any]] = []
+        for r in rows:
+            rc = str(r["range_code"])
+            prov = str(r["provider"] or "mk")
+            pref = "MS:" if prov == "miahsms" else ("SX:" if prov == "stex" else "")
+            target_code = f"{pref}{rc}" if pref and not rc.startswith(pref) else rc
+            if rc in hidden or target_code in hidden:
+                continue
+            dead.append({
+                "range_code": rc,
+                "hide_code": target_code,
+                "country": str(r["country"] or rc),
+                "provider": prov,
+                "taken": int(r["taken"] or 0),
+            })
+        return dead

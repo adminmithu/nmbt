@@ -54,8 +54,8 @@ DB_PATH = os.getenv("DB_PATH", "bot.db").strip()
 db = BotDatabase(DB_PATH)
 
 
-async def _auto_cleanup_loop(stop_event: asyncio.Event) -> None:
-    """Periodically auto-remove unused numbers and weekly-clean logs/cache (>7 days)."""
+async def _auto_cleanup_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
+    """Periodically auto-remove unused numbers, auto-hide dead ranges, and weekly-clean logs/cache (>7 days)."""
     while not stop_event.is_set():
         if AUTO_REMOVE_UNUSED_MINUTES > 0:
             removed = db.cleanup_unused_numbers(AUTO_REMOVE_UNUSED_MINUTES)
@@ -64,6 +64,23 @@ async def _auto_cleanup_loop(stop_event: asyncio.Event) -> None:
         cleaned = db.cleanup_old_logs(days=7)
         if cleaned:
             logger.info("Weekly auto-clean removed %d old log/cache rows (>7 days)", cleaned)
+        if bot._is_dead_guard_enabled():
+            try:
+                dead_list = await asyncio.to_thread(db.find_dead_ranges, 35, 12)
+                if dead_list:
+                    hide_codes = [d["hide_code"] for d in dead_list]
+                    await asyncio.to_thread(db.set_ranges_hidden, hide_codes, True)
+                    if bot.admin_ids:
+                        lines = ["🧹 <b>Dead Range Auto-Hidden (0 OTPs / 35+ numbers)</b>\n"]
+                        for d in dead_list[:10]:
+                            _, c_disp = format_country_with_flag(d["country"], d["range_code"])
+                            lines.append(
+                                f"• <b>{c_disp}</b> (<code>{d['range_code']}</code>) — 0/{d['taken']} OTP"
+                            )
+                        lines.append("\n<i>Restore anytime from Admin Panel → Hide / Show.</i>")
+                        await bot._notify_admins("\n".join(lines))
+            except Exception as exc:
+                logger.warning("Dead range guard error: %s", exc)
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=300)
         except asyncio.TimeoutError:
@@ -988,7 +1005,7 @@ async def lifespan(app: FastAPI):
                     await asyncio.sleep(3)
 
         polling_task = asyncio.create_task(_supervise("telegram_polling", lambda: bot.run_polling(stop_event)))
-        cleanup_task = asyncio.create_task(_supervise("auto_cleanup", lambda: _auto_cleanup_loop(stop_event)))
+        cleanup_task = asyncio.create_task(_supervise("auto_cleanup", lambda: _auto_cleanup_loop(bot, stop_event)))
         mk_poll_task = asyncio.create_task(_supervise("mk_status_poll", lambda: _mk_status_poll_loop(bot, stop_event)))
         mk_monitor_task = asyncio.create_task(_supervise("mk_monitor", lambda: _mk_monitor_loop(bot, stop_event)))
         radar_task = asyncio.create_task(_supervise("mk_radar_forward", lambda: _mk_radar_forward_loop(bot, stop_event)))
