@@ -639,25 +639,22 @@ class TelegramBotHandler:
         return self.db.get_setting("hot_post_enabled", "on") != "off"
 
     def _is_mk_enabled(self) -> bool:
-        return self.mk.is_configured and self.db.get_setting("api_mk_enabled", "on") != "off"
+        return self.mk.is_configured and self.db.get_setting("api_mk_enabled", "off") == "on"
 
     def _is_ivas_enabled(self) -> bool:
-        default_val = "on" if self.ivas.is_configured else "off"
-        return self.ivas.is_configured and self.db.get_setting("api_ivas_enabled", default_val) != "off"
+        return self.ivas.is_configured and self.db.get_setting("api_ivas_enabled", "off") == "on"
 
     def _is_miahsms_enabled(self) -> bool:
-        default_val = "on" if self.miahsms.is_configured else "off"
-        return self.miahsms.is_configured and self.db.get_setting("api_miahsms_enabled", default_val) != "off"
+        return self.miahsms.is_configured and self.db.get_setting("api_miahsms_enabled", "off") == "on"
 
     def _is_stex_enabled(self) -> bool:
-        default_val = "on" if self.stex.is_configured else "off"
-        return self.stex.is_configured and self.db.get_setting("api_stex_enabled", default_val) != "off"
+        return self.stex.is_configured and self.db.get_setting("api_stex_enabled", "off") == "on"
 
     def _is_failover_enabled(self) -> bool:
         return (
             self.mk.is_configured
             and self.miahsms.is_configured
-            and self.db.get_setting("api_failover_enabled", "on") != "off"
+            and self.db.get_setting("api_failover_enabled", "off") == "on"
         )
 
     async def trigger_mk_failover(self, reason: str = "502/Timeout") -> bool:
