@@ -10,7 +10,7 @@ import httpx
 
 logger = logging.getLogger("mk-telegram-bot")
 
-DEFAULT_STEX_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX8U/tness/@public/api"
+DEFAULT_STEX_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX0U/tness/@public/api"
 
 
 class StexSMSError(Exception):
