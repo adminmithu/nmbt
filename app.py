@@ -913,14 +913,15 @@ async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
                         return
 
                     clean_digits = "".join(ch for ch in rng if ch.isdigit())
-                    _, c_disp = format_country_with_flag("", clean_digits or rng)
+                    c_name = country_for_range(clean_digits or rng)
+                    _, c_disp = format_country_with_flag(c_name, clean_digits or rng)
                     otp_val = extract_otp(msg_txt)
                     rate_bdt, rate_usd = get_rate_for_number(rng, clean_digits or rng)
 
                     async def _send_hit_group() -> None:
                         if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
-                            card_text, _ = format_radar_feed_message({
-                                "country": c_disp,
+                            card_text, card_otp = format_radar_feed_message({
+                                "country": c_name,
                                 "range": rng,
                                 "service": sid,
                                 "message": msg_txt,
@@ -929,7 +930,7 @@ async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
                                 await bot.send_message(
                                     TELEGRAM_LOG_CHAT_ID,
                                     card_text,
-                                    reply_markup=radar_group_inline_keyboard(rng, bot.bot_username),
+                                    reply_markup=otp_group_inline_keyboard(card_otp or otp_val or None, bot.bot_username),
                                     message_thread_id=thread_id,
                                 )
 

@@ -8,6 +8,7 @@ import html
 import logging
 import os
 import re
+import secrets
 import signal
 import tempfile
 import time
@@ -39,6 +40,71 @@ _HIDE_BTN_PATTERN = re.compile(r"^[✅🚫]\s+.+?\(([^)]+)\)$")
 _TRAFFIC_SERVICES = ("Facebook", "Instagram", "Imo", "Discord", "TikTok", "PayPal")
 _PICK_SERVICES = SERVICE_CHOICES
 _WITHDRAW_METHODS = ("bKash", "Nagad", "Rocket", "Binance")
+
+_FAKE_NAME_POOLS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "🇦🇪 Arabic",
+        ("مها", "حبيب", "نور", "سارة", "عمر", "فاطمة", "علي", "ليلى", "أحمد", "مريم", "خالد", "زينب", "يوسف", "هدى"),
+        ("حسن", "العتيبي", "المنصور", "الحربي", "الزهراني", "القحطاني", "الشمري", "السيد", "محمود", "إبراهيم", "سالم", "ناصر"),
+    ),
+    (
+        "🇺🇸 English",
+        ("Liam", "Olivia", "Noah", "Emma", "Ethan", "Sophia", "Mason", "Ava", "Lucas", "Mia", "James", "Chloe"),
+        ("Carter", "Bennett", "Parker", "Brooks", "Hayes", "Foster", "Reed", "Morgan", "Cooper", "Bailey", "Walker", "Price"),
+    ),
+    (
+        "🇫🇷 French",
+        ("Lucas", "Camille", "Léo", "Chloé", "Gabriel", "Manon", "Louis", "Léa", "Hugo", "Inès", "Arthur", "Jade"),
+        ("Martin", "Bernard", "Dubois", "Moreau", "Laurent", "Simon", "Lefèvre", "Girard", "Roux", "Fournier", "Mercier", "Blanc"),
+    ),
+    (
+        "🇪🇸 Spanish",
+        ("Mateo", "Sofía", "Santiago", "Valentina", "Diego", "Lucía", "Alejandro", "Camila", "Daniel", "Valeria", "Hugo", "Paula"),
+        ("García", "Rodríguez", "Martínez", "López", "González", "Pérez", "Sánchez", "Ramírez", "Torres", "Flores", "Rivera", "Díaz"),
+    ),
+    (
+        "🇮🇩 Indonesian",
+        ("Rizky", "Putri", "Aditya", "Siti", "Dimas", "Aulia", "Fajar", "Nadia", "Bagas", "Dewi", "Ilham", "Rani"),
+        ("Pratama", "Saputra", "Wijaya", "Santoso", "Kusuma", "Hidayat", "Nugroho", "Ramadhan", "Siregar", "Setiawan", "Utama", "Lestari"),
+    ),
+    (
+        "🇹🇷 Turkish",
+        ("Emre", "Zeynep", "Yusuf", "Elif", "Kerem", "Defne", "Mert", "Aslı", "Can", "Ece", "Burak", "Nehir"),
+        ("Yılmaz", "Kaya", "Demir", "Şahin", "Çelik", "Yıldız", "Aydın", "Öztürk", "Arslan", "Doğan", "Koç", "Kurt"),
+    ),
+    (
+        "🇷🇺 Russian",
+        ("Алексей", "Анна", "Дмитрий", "Мария", "Иван", "Елена", "Максим", "Ольга", "Сергей", "Наталья", "Артём", "Дарья"),
+        ("Иванов", "Смирнов", "Кузнецов", "Попов", "Соколов", "Лебедев", "Козлов", "Новиков", "Морозов", "Волков", "Зайцев", "Павлов"),
+    ),
+    (
+        "🇧🇩 Bengali",
+        ("আরিফ", "তানিয়া", "রাফি", "নুসরাত", "সাকিব", "মিম", "তাহমিদ", "সাদিয়া", "নাফিস", "জেরিন", "ইমরান", "ফারহানা"),
+        ("আহমেদ", "রহমান", "ইসলাম", "খান", "হোসেন", "চৌধুরী", "মাহমুদ", "হাসান", "করিম", "সরকার", "তালুকদার", "আলী"),
+    ),
+)
+
+
+def _build_fake_name_card() -> tuple[str, dict[str, Any]]:
+    lang_label, first_pool, last_pool = secrets.choice(_FAKE_NAME_POOLS)
+    first_name = secrets.choice(first_pool)
+    last_name = secrets.choice(last_pool)
+    text = "\n".join([
+        "╔══════════════════════╗",
+        "  👤 <b>FAKE NAME GENERATOR</b>",
+        "╚══════════════════════╝",
+        "",
+        f"🌐 <b>Language:</b> {html.escape(lang_label)}",
+        "👇 <i>Tap the names below to copy instantly</i>",
+    ])
+    markup = {
+        "inline_keyboard": [
+            [{"text": f"👤 {first_name}", "copy_text": {"text": first_name}, "style": "primary"}],
+            [{"text": f"👤 {last_name}", "copy_text": {"text": last_name}, "style": "primary"}],
+            [{"text": "🔄 Change Name", "callback_data": "fake_name_next", "style": "success"}],
+        ]
+    }
+    return text, markup
 
 _TWO_DIGIT_CC = {
     "20", "27", "30", "31", "32", "33", "34", "36", "39", "40", "41", "43", "44",
@@ -79,6 +145,7 @@ def user_menu_keyboard(is_admin: bool = False) -> dict[str, Any]:
         ],
         [
             {"text": "𝗠𝗬 𝗣𝗥𝗢𝗙𝗜𝗟𝗘", "style": "primary"},
+            {"text": "𝗙𝗔𝗞𝗘 𝗡𝗔𝗠𝗘", "style": "primary"},
         ],
         [
             {"text": "𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪", "style": "danger"},
@@ -1732,6 +1799,11 @@ class TelegramBotHandler:
             await self._send_live_traffic(chat_id, user_id)
             return
 
+        if text in ("𝗙𝗔𝗞𝗘 𝗡𝗔𝗠𝗘", "Fake Name", "/fakename"):
+            fn_text, fn_markup = _build_fake_name_card()
+            await self.send_message(chat_id, fn_text, reply_markup=fn_markup)
+            return
+
         if text == "Add Number":
             self._user_state[user_id] = "awaiting_user_numbers"
             await self.send_message(
@@ -2647,6 +2719,15 @@ class TelegramBotHandler:
                     country=cty,
                 ),
             )
+            return
+
+        if data == "fake_name_next":
+            await self.answer_callback(cb_id)
+            fn_text, fn_markup = _build_fake_name_card()
+            if message_id:
+                await self.edit_message_text(chat_id, int(message_id), fn_text, reply_markup=fn_markup)
+            else:
+                await self.send_message(chat_id, fn_text, reply_markup=fn_markup)
             return
 
         if data == "back_to_menu":
