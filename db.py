@@ -1368,7 +1368,7 @@ class BotDatabase:
                     )
                 else:
                     conn.execute(
-                        f"UPDATE dynamic_ranges SET is_active = 0, updated_at = ? WHERE range_code NOT LIKE 'SX:%' AND range_code NOT LIKE 'MS:%' AND range_code NOT IN ({placeholders})",
+                        f"UPDATE dynamic_ranges SET is_active = 0, updated_at = ? WHERE range_code NOT LIKE 'SX:%' AND range_code NOT LIKE 'MS:%' AND range_code NOT LIKE 'VX:%' AND range_code NOT IN ({placeholders})",
                         [now, *active_codes],
                     )
         self._dynamic_ranges_cache = None
@@ -1765,7 +1765,7 @@ class BotDatabase:
         for r in rows:
             rc = str(r["range_code"])
             prov = str(r["provider"] or "mk")
-            pref = "MS:" if prov == "miahsms" else ("SX:" if prov == "stex" else "")
+            pref = "MS:" if prov == "miahsms" else ("SX:" if prov == "stex" else ("VX:" if prov == "voltx" else ""))
             target_code = f"{pref}{rc}" if pref and not rc.startswith(pref) else rc
             if rc in hidden or target_code in hidden:
                 continue

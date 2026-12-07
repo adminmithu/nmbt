@@ -765,9 +765,16 @@ async def _hot_post_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> 
             pass
 
 
-async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
-    """Poll StexSMS /success-otp (user OTPs) & /console (global live feed -> OTP Group) every 3s,
-    and refresh /liveaccess ranges every 60s."""
+async def _2oo9_console_loop(
+    bot: TelegramBotHandler,
+    stop_event: asyncio.Event,
+    provider_key: str,
+    client_getter,
+    enabled_getter,
+    sync_fn,
+) -> None:
+    """Poll a 2oo9 provider (StexSMS / VoltxSMS) /success-otp & /console every 4.5s,
+    and refresh /liveaccess ranges in the background every 60s."""
     import time as _time
 
     thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
@@ -776,33 +783,32 @@ async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
     boot_ms = int((_time.time() - 30) * 1000)
 
     while not stop_event.is_set():
-        if bot._is_stex_enabled():
+        had_timeout = False
+        if enabled_getter():
+            api_client = client_getter()
             now_m = asyncio.get_running_loop().time()
             if (now_m - last_access_sync) >= 60.0:
                 last_access_sync = now_m
-                asyncio.create_task(bot.sync_stex_ranges())
+                asyncio.create_task(sync_fn())
 
-            # Only poll /success-otp when active Stex users exist; /console is cached 5s on Stex
             active_reqs_sx = await asyncio.to_thread(db.get_active_mk_requests)
             num_to_req: dict[str, dict[str, Any]] = {}
             for r in active_reqs_sx:
-                if (r.get("provider") or "mk") == "stex":
+                if (r.get("provider") or "mk") == provider_key:
                     num_to_req[str(r["number"]).lstrip("+")] = r
 
             if num_to_req:
                 succ_res, con_res = await asyncio.gather(
-                    bot.stex.success_otp(),
-                    bot.stex.console(),
+                    api_client.success_otp(),
+                    api_client.console(),
                     return_exceptions=True,
                 )
             else:
                 succ_res = None
                 try:
-                    con_res = await bot.stex.console()
+                    con_res = await api_client.console()
                 except Exception as exc:
                     con_res = exc
-
-            had_timeout = False
             if isinstance(succ_res, BaseException):
                 if isinstance(succ_res, StexSMSError):
                     if succ_res.status_code >= 500:
@@ -820,7 +826,7 @@ async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
                         if not num or not msg_txt:
                             return
                         otp_id = str(item.get("otp_id") or f"{num}:{item.get('time') or ''}:{msg_txt[:25]}")
-                        if not await asyncio.to_thread(db.mark_sms_id_seen, f"stex_u:{otp_id}"):
+                        if not await asyncio.to_thread(db.mark_sms_id_seen, f"{provider_key}_u:{otp_id}"):
                             return
 
                         req_info = num_to_req.get(num)
@@ -908,7 +914,7 @@ async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
                     msg_txt = str(h.get("message") or "").strip()
                     if not rng or not msg_txt:
                         return
-                    hit_key = f"stex_c:{rng}:{sid}:{hit_time}:{msg_txt[:25]}"
+                    hit_key = f"{provider_key}_c:{rng}:{sid}:{hit_time}:{msg_txt[:25]}"
                     if not await asyncio.to_thread(db.mark_sms_id_seen, hit_key):
                         return
 
@@ -955,7 +961,7 @@ async def _stex_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
                     await asyncio.gather(*(_deliver_stex_hit(h) for h in hits), return_exceptions=True)
 
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=12.0 if (bot._is_stex_enabled() and locals().get("had_timeout")) else 4.5)
+            await asyncio.wait_for(stop_event.wait(), timeout=12.0 if (enabled_getter() and had_timeout) else 4.5)
         except asyncio.TimeoutError:
             pass
 
@@ -1013,18 +1019,33 @@ async def lifespan(app: FastAPI):
         daily_report_task = asyncio.create_task(_supervise("daily_midnight_report", lambda: _daily_midnight_report_loop(bot, stop_event)))
         ivas_task = asyncio.create_task(_supervise("ivas_sync", lambda: _ivas_sync_loop(bot, stop_event)))
         miahsms_task = asyncio.create_task(_supervise("miahsms_console", lambda: _miahsms_console_loop(bot, stop_event)))
-        stex_task = asyncio.create_task(_supervise("stex_console", lambda: _stex_console_loop(bot, stop_event)))
+        stex_task = asyncio.create_task(
+            _supervise(
+                "stex_console",
+                lambda: _2oo9_console_loop(
+                    bot, stop_event, "stex", lambda: bot.stex, bot._is_stex_enabled, bot.sync_stex_ranges
+                ),
+            )
+        )
+        voltx_task = asyncio.create_task(
+            _supervise(
+                "voltx_console",
+                lambda: _2oo9_console_loop(
+                    bot, stop_event, "voltx", lambda: bot.voltx, bot._is_voltx_enabled, bot.sync_voltx_ranges
+                ),
+            )
+        )
         hot_post_task = asyncio.create_task(_supervise("hot_post", lambda: _hot_post_loop(bot, stop_event)))
-        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, hot_post_task):
+        for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, voltx_task, hot_post_task):
             task.add_done_callback(_on_task_done)
 
         try:
             yield
         finally:
             stop_event.set()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, hot_post_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, voltx_task, hot_post_task):
                 task.cancel()
-            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, hot_post_task):
+            for task in (polling_task, cleanup_task, mk_poll_task, mk_monitor_task, radar_task, daily_report_task, ivas_task, miahsms_task, stex_task, voltx_task, hot_post_task):
                 try:
                     await task
                 except asyncio.CancelledError:

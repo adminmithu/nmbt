@@ -140,7 +140,7 @@ def get_countries_for_service(
             panel = "sx" if is_sx else ("ms" if is_ms else ("vx" if is_vx else "mk"))
             raw_code = code[3:] if (is_vx or is_ms or is_sx) else code
             raw_country = str(row.get("country") or "").strip()
-            base_country = raw_country.replace("💠", "").replace("🔹", "").replace("⚡", "").replace("🔸", "").strip()
+            base_country = raw_country.replace("💠", "").replace("🔹", "").replace("⚡", "").replace("🔸", "").replace("❇️", "").strip()
             if not base_country or base_country.lower() == "unknown" or any(ch.isdigit() for ch in base_country):
                 resolved = country_for_range(raw_code)
                 if resolved != "Unknown":
@@ -166,7 +166,7 @@ def get_countries_for_service(
             k = ("mk", c.country.strip().lower())
             panel_country_idx[k] = panel_country_idx.get(k, 0) + 1
 
-    _panel_badges = {"mk": " ⚡", "ms": " 🔹", "sx": " 💠", "iv": " 🔸"}
+    _panel_badges = {"mk": " ⚡", "ms": " 🔹", "sx": " 💠", "vx": " ❇️", "iv": " 🔸"}
     for dedup_key, base_country, code, raw_code, panel, svcs in pending_dyn:
         total = panel_country_counts.get(dedup_key, 1)
         idx = panel_country_idx.get(dedup_key, 0) + 1
@@ -186,7 +186,7 @@ def find_country_by_label(
     service_name: str | None = None,
 ) -> CountryRange | None:
     clean = label.replace("🔥", "").strip().lower()
-    clean_no_badge = clean.replace("💠", "").replace("🔹", "").replace("⚡", "").replace("🔸", "").strip()
+    clean_no_badge = clean.replace("💠", "").replace("🔹", "").replace("⚡", "").replace("🔸", "").replace("❇️", "").strip()
     for c in MK_CATALOG:
         if c.label.lower() in (clean, clean_no_badge) or c.country.lower() in (clean, clean_no_badge) or c.range_code.lower() == clean:
             return c
@@ -208,7 +208,7 @@ def find_country_by_label(
             panel = code[:2].lower() if has_pref else "mk"
             raw_code = code[3:] if has_pref else code
             raw_country = str(row.get("country") or "Unknown").strip()
-            base_country = raw_country.replace("💠", "").replace("🔹", "").replace("⚡", "").replace("🔸", "").strip()
+            base_country = raw_country.replace("💠", "").replace("🔹", "").replace("⚡", "").replace("🔸", "").replace("❇️", "").strip()
             if not base_country or base_country.lower() == "unknown" or any(ch.isdigit() for ch in base_country):
                 resolved = country_for_range(raw_code)
                 if resolved != "Unknown":
@@ -219,7 +219,7 @@ def find_country_by_label(
             panel_counts[k] = panel_counts.get(k, 0) + 1
             parsed.append((k, base_country, code, raw_code, panel))
 
-        _panel_badges = {"mk": " ⚡", "ms": " 🔹", "sx": " 💠", "iv": " 🔸"}
+        _panel_badges = {"mk": " ⚡", "ms": " 🔹", "sx": " 💠", "vx": " ❇️", "iv": " 🔸"}
         panel_idx: dict[tuple[str, str], int] = {}
         for k, base_country, code, raw_code, panel in parsed:
             total = panel_counts.get(k, 1)

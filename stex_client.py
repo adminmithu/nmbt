@@ -11,14 +11,15 @@ import httpx
 logger = logging.getLogger("mk-telegram-bot")
 
 DEFAULT_STEX_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX0U/tness/@public/api"
+DEFAULT_VOLTX_BASE_URL = "https://api.2oo9.cloud/MXS47FLFX0U/tnevs/@public/api"
 
 
 class StexSMSError(Exception):
-    def __init__(self, status_code: int, message: str, meta_code: int | None = None) -> None:
+    def __init__(self, status_code: int, message: str, meta_code: int | None = None, provider: str = "StexSMS") -> None:
         self.status_code = status_code
         self.message = message
         self.meta_code = meta_code
-        super().__init__(f"StexSMS API error {status_code}: {message}")
+        super().__init__(f"{provider} API error {status_code}: {message}")
 
 
 class StexSMSClient:
@@ -27,12 +28,16 @@ class StexSMSClient:
         client: httpx.AsyncClient,
         api_key: str | None = None,
         base_url: str | None = None,
+        origin_url: str = "https://stexsms.com",
+        provider_label: str = "StexSMS",
     ) -> None:
         self.client = client
-        self.api_key = (api_key or os.getenv("STEX_API_KEY", "")).strip()
+        self.api_key = (os.getenv("STEX_API_KEY", "") if api_key is None else api_key).strip()
         self.base_url = (
-            base_url or os.getenv("STEX_API_BASE_URL", DEFAULT_STEX_BASE_URL)
+            os.getenv("STEX_API_BASE_URL", DEFAULT_STEX_BASE_URL) if base_url is None else base_url
         ).strip().rstrip("/")
+        self.origin_url = origin_url.rstrip("/")
+        self.provider_label = provider_label
 
     @property
     def is_configured(self) -> bool:
@@ -42,8 +47,8 @@ class StexSMSClient:
         hdrs = {
             "mauthapi": self.api_key,
             "Accept": "application/json",
-            "Origin": "https://stexsms.com",
-            "Referer": "https://stexsms.com/",
+            "Origin": self.origin_url,
+            "Referer": f"{self.origin_url}/",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         }
         if has_body:

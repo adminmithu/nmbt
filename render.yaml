@@ -33,6 +33,10 @@ services:
         sync: false
       - key: STEX_API_BASE_URL
         value: https://api.2oo9.cloud/MXS47FLFX0U/tness/@public/api
+      - key: VOLTX_API_KEY
+        sync: false
+      - key: VOLTX_API_BASE_URL
+        value: https://api.2oo9.cloud/MXS47FLFX0U/tnevs/@public/api
       - key: MK_POLL_INTERVAL_SECONDS
         value: "1.0"
       - key: AUTO_REMOVE_UNUSED_MINUTES
