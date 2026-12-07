@@ -18,6 +18,7 @@ import httpx
 
 from db import BotDatabase
 from mk_catalog import (
+    COUNTRY_META,
     RANGE_RATES,
     SERVICE_CHOICES,
     country_for_range,
@@ -2519,6 +2520,41 @@ class TelegramBotHandler:
                 )
             return
 
+        if data in ("radar_main", "radar_refresh"):
+            text, markup = self._render_radar_main()
+            await self.answer_callback(cb_id, "🔄 Refreshed!" if data == "radar_refresh" else "")
+            if message_id:
+                await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+            return
+
+        if data == "radar_close":
+            await self.answer_callback(cb_id)
+            if message_id:
+                res = await self.tg_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+                if not res or not res.get("ok"):
+                    await self.edit_message_text(chat_id, message_id, "❌ <b>Network Traffic closed.</b>")
+            return
+
+        if data.startswith("radar_svc:"):
+            svc_q = data.split(":", 1)[1]
+            text, markup = self._render_radar_service(svc_q)
+            await self.answer_callback(cb_id)
+            if message_id:
+                await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+            return
+
+        if data.startswith("radar_cty:"):
+            payload = data.split(":", 1)[1]
+            if "|" in payload:
+                svc_q, cty_k = payload.split("|", 1)
+                text, markup = self._render_radar_country(svc_q, cty_k)
+                await self.answer_callback(cb_id)
+                if message_id:
+                    await self.edit_message_text(chat_id, message_id, text, reply_markup=markup)
+            else:
+                await self.answer_callback(cb_id)
+            return
+
         if data.startswith("wm_toggle:") and self._is_admin(user_id):
             method = data.split(":", 1)[1]
             if method in _WITHDRAW_METHODS:
@@ -3581,129 +3617,206 @@ class TelegramBotHandler:
             reply_markup=cancel_keyboard(),
         )
 
-    def _render_live_traffic_text(self, service_filter: str | None = None) -> str:
-        traffic = self.db.get_live_traffic(minutes=30, service_filter=service_filter)
+    @staticmethod
+    def _normalize_radar_service(raw: str) -> str:
+        s = str(raw or "").strip()
+        if not s:
+            return "Unknown"
+        canon = {
+            "facebook": "Facebook",
+            "whatsapp": "WhatsApp",
+            "telegram": "Telegram",
+            "imo": "IMO",
+            "tiktok": "TikTok",
+            "instagram": "Instagram",
+            "twilio": "Twilio",
+            "authmsg": "Authmsg",
+            "twverify": "Twverify",
+            "x app": "X App",
+            "xapp": "X App",
+            "twitter": "Twitter",
+            "paypal": "PayPal",
+            "google": "Google",
+            "gmail": "Gmail",
+            "apple": "Apple",
+            "ding": "Ding",
+            "verify": "Verify",
+            "alipay": "Alipay",
+            "info": "Info",
+            "didi": "Didi",
+            "microsoft": "Microsoft",
+            "snapchat": "Snapchat",
+            "viber": "Viber",
+            "line": "Line",
+            "uber": "Uber",
+            "amazon": "Amazon",
+            "discord": "Discord",
+            "indrive": "inDrive",
+            "lalamove": "Lalamove",
+            "plvotp": "PLVOTP",
+            "bolt": "Bolt",
+        }
+        low = s.lower()
+        if low in canon:
+            return canon[low]
+        return s.title() if s.isupper() or s.islower() else s
 
-        if service_filter:
-            rows = traffic.get("rows", [])
-            if not rows:
-                return (
-                    f"📊 <b>Live Traffic — {html.escape(service_filter)} (Last 30 min)</b>\n\n"
-                    "No SMS traffic recorded in the last 30 minutes.\n"
-                    "<i>Auto-updating every 1s...</i>"
-                )
+    @staticmethod
+    def _radar_service_icon(svc: str) -> str:
+        low = svc.lower()
+        icons = {
+            "facebook": "📘",
+            "whatsapp": "💬",
+            "telegram": "✈️",
+            "imo": "💬",
+            "tiktok": "🎵",
+            "instagram": "📸",
+            "google": "🔎",
+            "gmail": "📧",
+            "apple": "🍎",
+            "paypal": "💳",
+            "twitter": "🐦",
+            "x app": "🐦",
+            "discord": "🎮",
+            "snapchat": "👻",
+            "amazon": "📦",
+        }
+        return icons.get(low, "🖥")
 
-            lines = [f"🔥 <b>Top Countries for {html.escape(service_filter)} (Last 30 min)</b>\n"]
-            for idx, r in enumerate(rows, start=1):
-                lines.append(
-                    f"{idx}. <b>{html.escape(r['range_name'])}</b> — "
-                    f"<b>{r['sms_count']}</b> SMS (Available: {r['available_numbers']})"
-                )
-            lines.append("\n<i>⚡ Live: auto-updates every 1s</i>")
-            return "\n".join(lines)
+    @staticmethod
+    def _normalize_radar_range(number: str, range_name: str) -> str:
+        num = str(number or "").strip().lstrip("+")
+        rng = str(range_name or "").strip()
+        if num.upper().endswith("X"):
+            return num.upper()
+        if rng.upper().endswith("X"):
+            return rng.upper()
+        digits = "".join(ch for ch in num if ch.isdigit())
+        if len(digits) >= 7:
+            return f"{digits[:5]}XXX"
+        return num or rng or "-"
 
-        services = traffic.get("services", [])
-        if not services:
-            return (
-                "📊 <b>Live Traffic (Last 30 min)</b>\n\n"
-                "No incoming SMS traffic in the last 30 minutes. Once OTPs arrive, "
-                "all active services and their top countries will appear here!\n"
-                "<i>⚡ Live: auto-updates every 1s</i>"
-            )
+    @staticmethod
+    def _resolve_radar_country(range_name: str, number: str) -> tuple[str, str, str]:
+        """Return (flag, 'Country (ISO)', 'ISO_OR_KEY') cleanly without duplicate flags."""
+        clean_num = str(number or "").strip().lstrip("+")
+        resolved = country_for_range(clean_num)
+        if resolved == "Unknown":
+            raw = re.sub(r"[\U0001F1E6-\U0001F1FF]{2}", "", str(range_name or "")).strip()
+            raw = re.sub(r"\s*\([A-Z]{2}\)\s*$", "", raw).strip()
+            resolved = raw or "Unknown"
+        meta = COUNTRY_META.get(resolved.lower())
+        if meta:
+            flag, iso = meta
+            return flag, f"{resolved} ({iso})", iso
+        flag = flag_for_number(clean_num) if clean_num else "🌍"
+        short_key = re.sub(r"[^A-Za-z0-9]", "", resolved)[:12].upper() or "UNK"
+        return flag, resolved, short_key
 
-        lines = ["📊 <b>Live Traffic — All Services (Last 30 min)</b>"]
-        for svc in services:
-            lines.append(f"\n🔥 <b>{html.escape(svc['source'])}</b> ({svc['sms_count']} SMS)")
-            for idx, rng in enumerate(svc["top_ranges"], start=1):
-                lines.append(
-                    f"   {idx}. {html.escape(rng['range_name'])} — "
-                    f"<b>{rng['sms_count']}</b> SMS (Avail: {rng['available_numbers']})"
-                )
-        lines.append("\n<i>⚡ Live: auto-updates every 1s</i>\n👇 Tap a service below:")
-        return "\n".join(lines)
+    def _build_radar_snapshot(self) -> dict[str, Any]:
+        rows = self.db.get_recent_traffic_rows(minutes=60, limit=3000)
+        svc_totals: dict[str, int] = {}
+        cty_totals: dict[str, dict[str, int]] = {}
+        cty_meta: dict[str, tuple[str, str]] = {}
+        rng_totals: dict[tuple[str, str], dict[str, int]] = {}
 
-    async def _fetch_live_traffic_text(self, service_filter: str | None = None) -> str:
-        if self.mk.is_configured:
-            try:
-                radar_data = await self.mk.radar(q=service_filter, limit=200, charts=True)
-                items = self._extract_items(radar_data)
-                header_label = (
-                    f"📡 Prime RADAR — {html.escape(service_filter.upper())}"
-                    if service_filter
-                    else "📡 Prime RADAR"
-                )
-                header_box = (
-                    "╔══════════════════════╗\n"
-                    f"  <b>{header_label}</b>\n"
-                    "╚══════════════════════╝"
-                )
-                if not items:
-                    return (
-                        f"{header_box}\n\n"
-                        "⏳ No live SMS traffic right now.\n"
-                        "<i>⚡ Auto-updating every 3s...</i>"
-                    )
-
-                grouped: dict[tuple[str, str], int] = {}
-                samples: list[str] = []
-                for it in items:
-                    country = str(it.get("country") or "Unknown")
-                    rng = str(it.get("range") or it.get("range_code") or it.get("range_name") or "-")
-                    cat = find_country_by_label(rng) or find_country_by_label(country)
-                    country_disp = cat.label if cat else country
-                    grouped[(country_disp, rng)] = grouped.get((country_disp, rng), 0) + 1
-                    if len(samples) < 5:
-                        src = str(it.get("sender") or it.get("source") or it.get("service") or "SMS")
-                        num = str(it.get("number") or it.get("masked_number") or rng)
-                        s_flag, _ = format_country_with_flag(country, num)
-                        samples.append(
-                            f"• <b>{html.escape(src)}</b> | {s_flag} <code>{html.escape(num)}</code> | ✅ Live"
-                        )
-
-                top_groups = sorted(grouped.items(), key=lambda x: x[1], reverse=True)[:10]
-                lines = [header_box, "", "🔥 <b>Top Active Countries:</b>"]
-                for idx, ((country_disp, rng), cnt) in enumerate(top_groups, start=1):
-                    lines.append(
-                        f"{idx}. <b>{html.escape(country_disp)}</b> "
-                        f"(<code>{html.escape(rng)}</code>) — <b>{cnt}</b> hits"
-                    )
-
-                if samples:
-                    lines.append("\n📩 <b>Latest Live Hits:</b>")
-                    lines.extend(samples)
-
-                lines.append("\n──────────────────────")
-                lines.append("<i>⚡ Live Radar: auto-updates every 3s</i>")
-                return "\n".join(lines)
-            except MKNetworkError as exc:
-                return f"⚠️ Could not load Prime Radar: <code>{html.escape(exc.message)}</code>"
-
-        return self._render_live_traffic_text(service_filter=service_filter)
-
-    async def _live_traffic_updater(
-        self,
-        chat_id: int,
-        user_id: int,
-        message_id: int,
-        service_filter: str | None,
-        initial_text: str,
-    ) -> None:
-        last_text = initial_text
-        while self._user_state.get(user_id) == "viewing_traffic":
-            await asyncio.sleep(3)
-            if self._user_state.get(user_id) != "viewing_traffic":
-                break
-            new_text = await self._fetch_live_traffic_text(service_filter=service_filter)
-            if new_text == last_text:
+        for r in rows:
+            cnt = int(r.get("cnt") or 0)
+            if cnt <= 0:
                 continue
-            res = await self.edit_message_text(chat_id, message_id, new_text)
-            if res and res.get("ok"):
-                last_text = new_text
-            elif res and res.get("error_code") == 429:
-                retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
-                await asyncio.sleep(retry_after)
-            elif res and res.get("error_code") == 400 and "not modified" not in str(res.get("description", "")).lower():
-                break
+            svc = self._normalize_radar_service(str(r.get("source") or ""))
+            num = str(r.get("number") or "")
+            rname = str(r.get("range_name") or "")
+            flag, cty_disp, cty_key = self._resolve_radar_country(rname, num)
+            rng_code = self._normalize_radar_range(num, rname)
+
+            svc_totals[svc] = svc_totals.get(svc, 0) + cnt
+            cty_meta[cty_key] = (flag, cty_disp)
+            cty_map = cty_totals.setdefault(svc, {})
+            cty_map[cty_key] = cty_map.get(cty_key, 0) + cnt
+            rng_map = rng_totals.setdefault((svc, cty_key), {})
+            rng_map[rng_code] = rng_map.get(rng_code, 0) + cnt
+
+        sorted_svcs = sorted(svc_totals.items(), key=lambda x: x[1], reverse=True)
+        return {
+            "services": sorted_svcs,
+            "cty_totals": cty_totals,
+            "cty_meta": cty_meta,
+            "rng_totals": rng_totals,
+        }
+
+    def _render_radar_main(self) -> tuple[str, dict[str, Any]]:
+        snap = self._build_radar_snapshot()
+        services = snap["services"][:20]
+        lines = [
+            "╔═══════════════╗",
+            "║ 📈 <b>NETWORK TRAFFIC</b>",
+            "╚═══════════════╝",
+        ]
+        buttons: list[list[dict[str, Any]]] = []
+        if not services:
+            lines.append("\n⏳ <i>No live OTP traffic recorded yet. Tap Refresh to check again.</i>")
+        else:
+            for svc, cnt in services:
+                lines.append(f"» 🖥 <b>{html.escape(svc)}</b>")
+                lines.append(f"➥ {cnt} OTP\n")
+                icon = self._radar_service_icon(svc)
+                buttons.append([{
+                    "text": f"{icon} Explore {svc} Range",
+                    "callback_data": f"radar_svc:{svc[:48]}",
+                    "style": "primary",
+                }])
+        buttons.append([
+            {"text": "🔄 Refresh", "callback_data": "radar_refresh", "style": "success"},
+            {"text": "❌ Close", "callback_data": "radar_close", "style": "danger"},
+        ])
+        return "\n".join(lines).rstrip(), {"inline_keyboard": buttons}
+
+    def _render_radar_service(self, svc_query: str) -> tuple[str, dict[str, Any]]:
+        snap = self._build_radar_snapshot()
+        svc_name = next((s for s, _ in snap["services"] if s.lower() == svc_query.lower()), svc_query)
+        cty_map = snap["cty_totals"].get(svc_name, {})
+        sorted_ctys = sorted(cty_map.items(), key=lambda x: x[1], reverse=True)[:15]
+        lines = [
+            f"👑 <b>Explore Service:</b> {html.escape(svc_name)}",
+            "",
+            "Select a country to view available ranges:" if sorted_ctys else "<i>No countries found for this service right now.</i>",
+        ]
+        buttons: list[list[dict[str, Any]]] = []
+        for idx, (cty_key, cnt) in enumerate(sorted_ctys, start=1):
+            flag, cty_disp = snap["cty_meta"].get(cty_key, ("🌍", cty_key))
+            buttons.append([{
+                "text": f"{flag} {idx}. {cty_disp} - {cnt} OTP",
+                "callback_data": f"radar_cty:{svc_name[:28]}|{cty_key[:20]}",
+                "style": "primary",
+            }])
+        buttons.append([{"text": "⬅️ Back", "callback_data": "radar_main", "style": "danger"}])
+        return "\n".join(lines), {"inline_keyboard": buttons}
+
+    def _render_radar_country(self, svc_query: str, cty_key: str) -> tuple[str, dict[str, Any]]:
+        snap = self._build_radar_snapshot()
+        svc_name = next((s for s, _ in snap["services"] if s.lower() == svc_query.lower()), svc_query)
+        flag, cty_disp = snap["cty_meta"].get(cty_key, ("🌍", cty_key))
+        rng_map = snap["rng_totals"].get((svc_name, cty_key), {})
+        sorted_rngs = sorted(rng_map.items(), key=lambda x: x[1], reverse=True)[:15]
+        lines = [
+            f"👑 <b>Ranges for</b> {html.escape(svc_name)} - {flag} {html.escape(cty_key)}",
+            "",
+            (
+                "Click on any range below to get an instant tap-to-copy message!"
+                if sorted_rngs
+                else f"<i>No ranges found for {html.escape(cty_disp)}.</i>"
+            ),
+        ]
+        buttons: list[list[dict[str, Any]]] = []
+        for rng_code, cnt in sorted_rngs:
+            buttons.append([{
+                "text": f"📶 {rng_code} ({cnt})",
+                "copy_text": {"text": rng_code},
+                "style": "success",
+            }])
+        buttons.append([{"text": "⬅️ Back", "callback_data": f"radar_svc:{svc_name[:48]}", "style": "danger"}])
+        return "\n".join(lines), {"inline_keyboard": buttons}
 
     async def _send_live_traffic(
         self,
@@ -3712,14 +3825,12 @@ class TelegramBotHandler:
         service_filter: str | None = None,
     ) -> None:
         self._stop_traffic_task(user_id)
-        self._user_state[user_id] = "viewing_traffic"
-        text = await self._fetch_live_traffic_text(service_filter=service_filter)
-        res = await self.send_message(chat_id, text, reply_markup=live_traffic_keyboard())
-        msg_id = (res or {}).get("result", {}).get("message_id")
-        if msg_id:
-            self._traffic_tasks[user_id] = asyncio.create_task(
-                self._live_traffic_updater(chat_id, user_id, int(msg_id), service_filter, text)
-            )
+        self._user_state.pop(user_id, None)
+        if service_filter:
+            text, markup = self._render_radar_service(service_filter)
+        else:
+            text, markup = self._render_radar_main()
+        await self.send_message(chat_id, text, reply_markup=markup)
 
     def _render_profile_text(
         self,

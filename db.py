@@ -833,6 +833,34 @@ class BotDatabase:
                 )
             return {"services": by_service}
 
+    def get_recent_traffic_rows(self, minutes: int = 60, limit: int = 3000) -> list[dict[str, Any]]:
+        """Return aggregated (source, number, range_name, cnt) rows for Network Traffic Radar."""
+        cutoff = int(time.time()) - (minutes * 60) if minutes > 0 else 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT source, number, range_name, COUNT(*) AS cnt
+                FROM messages
+                WHERE created_at >= ?
+                GROUP BY source, number, range_name
+                ORDER BY cnt DESC
+                LIMIT ?
+                """,
+                (cutoff, limit),
+            ).fetchall()
+            if not rows and minutes > 0:
+                rows = conn.execute(
+                    """
+                    SELECT source, number, range_name, COUNT(*) AS cnt
+                    FROM messages
+                    GROUP BY source, number, range_name
+                    ORDER BY cnt DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
     def reset_used_numbers(self) -> int:
         """Admin utility: reset 'used' numbers back to 'available' and clear history."""
         with self._connect() as conn:
