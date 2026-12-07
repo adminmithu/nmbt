@@ -108,16 +108,15 @@ def get_countries_for_service(
             if dyn is not None and not dyn.get("is_active", 1):
                 continue
             if service_name == "All Platforms" or service_name in c.services:
-                lbl_mk = c.label if "⚡" in c.label else f"{c.label} ⚡"
-                result.append(CountryRange(lbl_mk, c.country, c.range_code, c.services))
+                result.append(CountryRange(c.label, c.country, c.range_code, c.services))
 
-    # Append live ranges discovered from MK, MiahSMS (MS:), or StexSMS (SX:)
-    # Group by (panel, base_country) so multiple ranges for the same country show as (1), (2), (3)
-    pending_dyn: list[tuple[tuple[str, str], str, str, str, bool, tuple[str, ...]]] = []
-    panel_country_counts: dict[tuple[str, str], int] = {}
+    # Append live ranges discovered from MK, MiahSMS (MS:), StexSMS (SX:), or VoltxSMS (VX:)
+    # Group by base_country so multiple ranges for the same country show as (1), (2), (3)
+    pending_dyn: list[tuple[str, str, str, str, str, tuple[str, ...]]] = []
+    panel_country_counts: dict[str, int] = {}
     if include_mk:
         for c in result:
-            k = ("mk", c.country.strip().lower())
+            k = c.country.strip().lower()
             panel_country_counts[k] = panel_country_counts.get(k, 0) + 1
 
     if dynamic_rows:
