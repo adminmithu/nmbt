@@ -1591,14 +1591,19 @@ class TelegramBotHandler:
             ):
                 self._user_state.pop(user_id, None)
             else:
-                raw_q = text.strip().lstrip("+").upper()
+                raw_clean = text.strip().lstrip("+").upper()
+                parts = [p for p in re.split(r"[\s/]+", raw_clean) if p]
+                raw_q = parts[0] if parts else ""
+                req_count: int | None = None
+                if len(parts) >= 2 and parts[1].isdigit():
+                    req_count = max(1, min(15, int(parts[1])))
                 digits = "".join(ch for ch in raw_q if ch.isdigit())
                 if not digits or len(digits) > 15:
                     await self.send_message(
                         chat_id,
                         (
                             "⚠️ Invalid input. Enter <b>1 to 15 digits</b> or a range like "
-                            "<code>26136XXX</code> (e.g. <code>880</code>, <code>225070</code>, <code>5115</code>):"
+                            "<code>26136XXX</code> or <code>26136XXX 5</code> (max 15):"
                         ),
                         reply_markup={
                             "inline_keyboard": [[
@@ -1623,6 +1628,7 @@ class TelegramBotHandler:
                     range_name=candidates[0],
                     service_name="All Platforms",
                     changed=True,
+                    requested_count=req_count,
                 )
                 return
 
@@ -1747,7 +1753,7 @@ class TelegramBotHandler:
                         for s in stock:
                             rname = str(s["range_name"])
                             avail = int(s["avail"])
-                            row.append({"text": f"{rname} 🔸 ({avail})", "style": "primary"})
+                            row.append({"text": f"{rname} ({avail})", "style": "primary"})
                             if len(row) == 2:
                                 rows.append(row)
                                 row = []
@@ -1785,7 +1791,7 @@ class TelegramBotHandler:
                         for s in ivas_stock:
                             rname = str(s["range_name"])
                             avail = int(s["avail"])
-                            iv_row.append({"text": f"{rname} 🔸 ({avail})", "style": "primary"})
+                            iv_row.append({"text": f"{rname} ({avail})", "style": "primary"})
                             if len(iv_row) == 2:
                                 kb_rows.append(iv_row)
                                 iv_row = []
@@ -1918,12 +1924,14 @@ class TelegramBotHandler:
                 "╚══════════════════════╝",
                 "",
                 "✅ <b>Instruction:</b>",
-                "Enter <b>1 to 15 digits</b> (or range like <code>26136XXX</code>) below to scan active numbers.",
+                "Enter <b>1 to 15 digits</b> or a range (e.g. <code>26136XXX</code>).",
+                "Add space + quantity (<b>1–15 max</b>) to grab multiple numbers at once!",
                 "",
                 "✏️ <b>Live Examples:</b>",
                 "➥ <code>880</code>",
                 "➥ <code>225070</code>",
-                "➥ <code>26136XXX</code>",
+                "➥ <code>26136XXX 5</code>",
+                "➥ <code>26136XXX 15</code>",
                 "",
                 "──────────────────────",
                 "💎 <i>Fastest Number Lookup Engine</i>",
@@ -3070,8 +3078,9 @@ class TelegramBotHandler:
         service_name: str | None = None,
         changed: bool = False,
         edit_message_id: int | None = None,
+        requested_count: int | None = None,
     ) -> None:
-        user_limit = self.db.get_user_number_limit(user_id)
+        user_limit = max(1, min(15, requested_count)) if requested_count is not None else self.db.get_user_number_limit(user_id)
         if not is_admin:
             rem = self._check_cooldown(user_id, seconds=1.0)
             if rem > 0:
@@ -3239,6 +3248,7 @@ class TelegramBotHandler:
         service_name: str | None = None,
         changed: bool = False,
         edit_message_id: int | None = None,
+        requested_count: int | None = None,
     ) -> None:
         is_admin = self._is_admin(user_id)
         svc = service_name or self._user_service.get(user_id) or "Any Service"
@@ -3258,7 +3268,7 @@ class TelegramBotHandler:
                 range_name = range_name[3:]
 
         if self._is_mk_enabled() and forced_provider is None:
-            user_limit = self.db.get_user_number_limit(user_id)
+            user_limit = max(1, min(15, requested_count)) if requested_count is not None else self.db.get_user_number_limit(user_id)
             if not is_admin:
                 rem = self._check_cooldown(user_id, seconds=1.0)
                 if rem > 0:
@@ -3517,7 +3527,7 @@ class TelegramBotHandler:
                     except MiahSMSError as exc:
                         return exc
 
-            batch_results = await asyncio.gather(*(_reserve_ms() for _ in range(user_limit)))
+            batch_results = await asyncio.gather(*(_reserve_ms() for _ in range(max(1, min(15, requested_count)) if requested_count is not None else user_limit)))
             if loading_task_ms:
                 loading_res = await loading_task_ms
                 loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
@@ -3624,6 +3634,7 @@ class TelegramBotHandler:
                 service_name=service_name,
                 changed=changed,
                 edit_message_id=edit_message_id,
+                requested_count=requested_count,
             )
             return
 
@@ -3640,6 +3651,7 @@ class TelegramBotHandler:
                 service_name=service_name,
                 changed=changed,
                 edit_message_id=edit_message_id,
+                requested_count=requested_count,
             )
             return
 

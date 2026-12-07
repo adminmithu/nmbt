@@ -156,24 +156,22 @@ def get_countries_for_service(
             if not (service_name == "All Platforms" or any(s.lower() == service_name.lower() for s in svcs)):
                 continue
 
-            dedup_key = (panel, base_country.lower())
+            dedup_key = base_country.lower()
             panel_country_counts[dedup_key] = panel_country_counts.get(dedup_key, 0) + 1
             pending_dyn.append((dedup_key, base_country, code, raw_code, panel, svcs))
 
-    panel_country_idx: dict[tuple[str, str], int] = {}
+    panel_country_idx: dict[str, int] = {}
     if include_mk:
         for c in result:
-            k = ("mk", c.country.strip().lower())
+            k = c.country.strip().lower()
             panel_country_idx[k] = panel_country_idx.get(k, 0) + 1
 
-    _panel_badges = {"mk": " ⚡", "ms": " 🔹", "sx": " 💠", "vx": " ❇️", "iv": " 🔸"}
-    for dedup_key, base_country, code, raw_code, panel, svcs in pending_dyn:
+    for dedup_key, base_country, code, raw_code, _panel, svcs in pending_dyn:
         total = panel_country_counts.get(dedup_key, 1)
         idx = panel_country_idx.get(dedup_key, 0) + 1
         panel_country_idx[dedup_key] = idx
         num_suffix = f" ({idx})" if total > 1 else ""
-        badge_suffix = _panel_badges.get(panel, "")
-        country_disp = f"{base_country}{num_suffix}{badge_suffix}"
+        country_disp = f"{base_country}{num_suffix}"
         flag, _ = format_country_with_flag(base_country, raw_code)
         result.append(CountryRange(f"{flag} {country_disp}", country_disp, code, svcs))
 
@@ -191,9 +189,9 @@ def find_country_by_label(
         if c.label.lower() in (clean, clean_no_badge) or c.country.lower() in (clean, clean_no_badge) or c.range_code.lower() == clean:
             return c
     if dynamic_rows:
-        # Check numbered labels per (panel, base_country) as well as direct labels
-        panel_counts: dict[tuple[str, str], int] = {}
-        parsed: list[tuple[tuple[str, str], str, str, str, str]] = []
+        # Check numbered labels per base_country as well as direct labels
+        panel_counts: dict[str, int] = {}
+        parsed: list[tuple[str, str, str, str]] = []
         for row in dynamic_rows:
             if not row.get("is_active", 1):
                 continue
@@ -205,7 +203,6 @@ def find_country_by_label(
                         continue
             code = str(row["range_code"])
             has_pref = code.startswith(("S2:", "VX:", "MS:", "SX:"))
-            panel = code[:2].lower() if has_pref else "mk"
             raw_code = code[3:] if has_pref else code
             raw_country = str(row.get("country") or "Unknown").strip()
             base_country = raw_country.replace("💠", "").replace("🔹", "").replace("⚡", "").replace("🔸", "").replace("❇️", "").strip()
@@ -215,29 +212,27 @@ def find_country_by_label(
                     base_country = resolved
             if not base_country or base_country.lower() == "unknown":
                 base_country = raw_code
-            k = (panel, base_country.lower())
+            k = base_country.lower()
             panel_counts[k] = panel_counts.get(k, 0) + 1
-            parsed.append((k, base_country, code, raw_code, panel))
+            parsed.append((k, base_country, code, raw_code))
 
-        _panel_badges = {"mk": " ⚡", "ms": " 🔹", "sx": " 💠", "vx": " ❇️", "iv": " 🔸"}
-        panel_idx: dict[tuple[str, str], int] = {}
-        for k, base_country, code, raw_code, panel in parsed:
+        panel_idx: dict[str, int] = {}
+        for k, base_country, code, raw_code in parsed:
             total = panel_counts.get(k, 1)
             idx = panel_idx.get(k, 0) + 1
             panel_idx[k] = idx
             flag, _ = format_country_with_flag(base_country, raw_code)
-            badge_suffix = _panel_badges.get(panel, "")
-            lbl_plain = f"{flag} {base_country}{badge_suffix}"
-            lbl_num = f"{flag} {base_country} ({idx}){badge_suffix}" if total > 1 else lbl_plain
-            if clean in (
+            lbl_plain = f"{flag} {base_country}"
+            lbl_num = f"{flag} {base_country} ({idx})" if total > 1 else lbl_plain
+            if clean_no_badge in (
                 lbl_num.lower(),
                 lbl_plain.lower(),
-                f"{base_country} ({idx}){badge_suffix}".lower(),
-                f"{base_country}{badge_suffix}".lower(),
+                f"{base_country} ({idx})".lower(),
+                base_country.lower(),
                 code.lower(),
                 raw_code.lower(),
             ):
-                return CountryRange(lbl_num, f"{base_country}{badge_suffix}", code, _ALL)
+                return CountryRange(lbl_num, base_country, code, _ALL)
     return None
 
 
