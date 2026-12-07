@@ -1044,7 +1044,7 @@ class BotDatabase:
             )
 
     def get_active_mk_requests(self) -> list[dict[str, Any]]:
-        cutoff = int(time.time()) - 960  # 15 min = 900s + small buffer
+        cutoff = int(time.time()) - 1260  # 20 min = 1200s + small buffer
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -1059,7 +1059,7 @@ class BotDatabase:
         return [dict(r) for r in rows]
 
     def get_user_active_mk_requests(self, user_id: int) -> list[dict[str, Any]]:
-        cutoff = int(time.time()) - 900
+        cutoff = int(time.time()) - 1200
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -1075,7 +1075,7 @@ class BotDatabase:
         return [dict(r) for r in rows]
 
     def count_user_active_mk_requests(self, user_id: int) -> int:
-        cutoff = int(time.time()) - 900
+        cutoff = int(time.time()) - 1200
         with self._connect() as conn:
             row = conn.execute(
                 """
@@ -1089,7 +1089,7 @@ class BotDatabase:
         return int(row[0]) if row else 0
 
     def get_latest_mk_request_for_user(self, user_id: int) -> dict[str, Any] | None:
-        cutoff = int(time.time()) - 960
+        cutoff = int(time.time()) - 1200
         with self._connect() as conn:
             row = conn.execute(
                 """

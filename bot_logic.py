@@ -149,7 +149,7 @@ def user_menu_keyboard(is_admin: bool = False) -> dict[str, Any]:
             {"text": "𝗙𝗔𝗞𝗘 𝗡𝗔𝗠𝗘", "style": "primary"},
         ],
         [
-            {"text": "𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪", "style": "danger"},
+            {"text": "𝗖𝗨𝗦𝗧𝗢𝗠 𝗡𝗨𝗠𝗕𝗘𝗥", "style": "primary"},
             {"text": "𝗦𝗨𝗣𝗣𝗢𝗥𝗧", "style": "success"},
         ],
     ]
@@ -1579,6 +1579,53 @@ class TelegramBotHandler:
             await self._assign_and_reply(chat_id, user_id, range_name=range_name)
             return
 
+        if state == "awaiting_custom_range":
+            if text in (
+                "𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "Get Number", "/number",
+                "𝗟𝗜𝗩𝗘 𝗥𝗔𝗗𝗔𝗥", "Live Traffic", "/traffic",
+                "𝗠𝗬 𝗣𝗥𝗢𝗙𝗜𝗟𝗘", "My Profile", "/profile",
+                "𝗙𝗔𝗞𝗘 𝗡𝗔𝗠𝗘", "Fake Name", "/fakename",
+                "𝗖𝗨𝗦𝗧𝗢𝗠 𝗡𝗨𝗠𝗕𝗘𝗥", "Custom Number", "/custom_number", "/search",
+                "𝗦𝗨𝗣𝗣𝗢𝗥𝗧", "Support", "/support",
+                "Admin Panel",
+            ):
+                self._user_state.pop(user_id, None)
+            else:
+                raw_q = text.strip().lstrip("+").upper()
+                digits = "".join(ch for ch in raw_q if ch.isdigit())
+                if not digits or len(digits) > 15:
+                    await self.send_message(
+                        chat_id,
+                        (
+                            "⚠️ Invalid input. Enter <b>1 to 15 digits</b> or a range like "
+                            "<code>26136XXX</code> (e.g. <code>880</code>, <code>225070</code>, <code>5115</code>):"
+                        ),
+                        reply_markup={
+                            "inline_keyboard": [[
+                                {"text": "⬅️ Back", "callback_data": "back_to_menu", "style": "danger"}
+                            ]]
+                        },
+                    )
+                    return
+                candidates = self._find_custom_range_candidates(raw_q)
+                if not candidates:
+                    await self.send_message(
+                        chat_id,
+                        "⚠️ No active API providers are enabled right now.",
+                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    )
+                    self._user_state.pop(user_id, None)
+                    return
+                self._user_state.pop(user_id, None)
+                await self._assign_and_reply(
+                    chat_id,
+                    user_id,
+                    range_name=candidates[0],
+                    service_name="All Platforms",
+                    changed=True,
+                )
+                return
+
         if text == "Back to Admin" and is_admin:
             self._user_state.pop(user_id, None)
             await self.send_message(
@@ -1861,6 +1908,35 @@ class TelegramBotHandler:
         if text in ("𝗠𝗬 𝗣𝗥𝗢𝗙𝗜𝗟𝗘", "My Profile", "/profile"):
             self._user_state.pop(user_id, None)
             await self._send_profile(chat_id, user_id, full_name, username, is_admin=is_admin)
+            return
+
+        if text in ("𝗖𝗨𝗦𝗧𝗢𝗠 𝗡𝗨𝗠𝗕𝗘𝗥", "Custom Number", "/custom_number", "/search"):
+            self._user_state[user_id] = "awaiting_custom_range"
+            search_text = "\n".join([
+                "╔══════════════════════╗",
+                "  🔍 <b>PRIME SEARCH SYSTEM</b>",
+                "╚══════════════════════╝",
+                "",
+                "✅ <b>Instruction:</b>",
+                "Enter <b>1 to 15 digits</b> (or range like <code>26136XXX</code>) below to scan active numbers.",
+                "",
+                "✏️ <b>Live Examples:</b>",
+                "➥ <code>880</code>",
+                "➥ <code>225070</code>",
+                "➥ <code>26136XXX</code>",
+                "",
+                "──────────────────────",
+                "💎 <i>Fastest Number Lookup Engine</i>",
+            ])
+            await self.send_message(
+                chat_id,
+                search_text,
+                reply_markup={
+                    "inline_keyboard": [[
+                        {"text": "⬅️ Back", "callback_data": "back_to_menu", "style": "danger"}
+                    ]]
+                },
+            )
             return
 
         if text in ("𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪", "Withdraw", "/withdraw"):
@@ -3817,6 +3893,67 @@ class TelegramBotHandler:
             }])
         buttons.append([{"text": "⬅️ Back", "callback_data": f"radar_svc:{svc_name[:48]}", "style": "danger"}])
         return "\n".join(lines), {"inline_keyboard": buttons}
+
+    def _find_custom_range_candidates(self, raw_input: str) -> list[str]:
+        """Match a user prefix/range (e.g. 26136XXX, 880, 225070, 5115) against active enabled panels."""
+        raw = raw_input.strip().lstrip("+").upper()
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if not digits:
+            return []
+
+        scored: list[tuple[int, int, int, str]] = []
+        for row in self.db.get_dynamic_ranges():
+            if not row.get("is_active", 1):
+                continue
+            rc = str(row.get("range_code") or "").strip()
+            if not rc:
+                continue
+            if rc.startswith("VX:"):
+                if not self._is_voltx_enabled():
+                    continue
+                bare = rc[3:]
+            elif rc.startswith("SX:"):
+                if not self._is_stex_enabled():
+                    continue
+                bare = rc[3:]
+            elif rc.startswith("MS:"):
+                if not self._is_miahsms_enabled():
+                    continue
+                bare = rc[3:]
+            else:
+                if not self._is_mk_enabled():
+                    continue
+                bare = rc
+
+            row_digits = "".join(ch for ch in bare if ch.isdigit())
+            if not row_digits:
+                continue
+            is_exc = 0 if "excellent" in str(row.get("health") or "").lower() else 1
+            if row_digits == digits or bare.upper() == raw:
+                scored.append((0, is_exc, len(row_digits), rc))
+            elif row_digits.startswith(digits):
+                scored.append((1, is_exc, len(row_digits), rc))
+            elif digits.startswith(row_digits):
+                scored.append((2, is_exc, -len(row_digits), rc))
+
+        scored.sort(key=lambda x: (x[0], x[1], x[2]))
+        candidates = [item[3] for item in scored]
+
+        rng_val = raw if raw.endswith("X") else f"{digits}XXX"
+        fallbacks: list[str] = []
+        if self._is_voltx_enabled():
+            fallbacks.append(f"VX:{rng_val}")
+        if self._is_stex_enabled():
+            fallbacks.append(f"SX:{rng_val}")
+        if self._is_miahsms_enabled():
+            fallbacks.append(f"MS:{rng_val}")
+        if self._is_mk_enabled():
+            fallbacks.append(digits)
+
+        for fb in fallbacks:
+            if fb not in candidates:
+                candidates.append(fb)
+        return candidates
 
     async def _send_live_traffic(
         self,
