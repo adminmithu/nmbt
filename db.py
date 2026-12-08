@@ -252,6 +252,7 @@ class BotDatabase:
                     rate_usd REAL NOT NULL DEFAULT 0,
                     user_id INTEGER,
                     user_earned_bdt REAL NOT NULL DEFAULT 0,
+                    provider TEXT NOT NULL DEFAULT '',
                     created_at INTEGER NOT NULL
                 );
 
@@ -283,6 +284,7 @@ class BotDatabase:
             },
             "messages": {
                 "range_name": "TEXT NOT NULL DEFAULT 'Unknown'",
+                "provider": "TEXT NOT NULL DEFAULT ''",
                 "rate_bdt": "REAL NOT NULL DEFAULT 0",
                 "rate_usd": "REAL NOT NULL DEFAULT 0",
                 "user_id": "INTEGER",
@@ -676,15 +678,16 @@ class BotDatabase:
         rate_usd: float = 0.0,
         user_id: int | None = None,
         user_earned_bdt: float = 0.0,
+        provider: str = "",
     ) -> None:
         clean_num = number.strip().lstrip("+")
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO messages (number, range_name, source, message, otp, received_at, rate_bdt, rate_usd, user_id, user_earned_bdt, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO messages (number, range_name, source, message, otp, received_at, rate_bdt, rate_usd, user_id, user_earned_bdt, provider, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, rate_bdt, rate_usd, user_id, user_earned_bdt, int(time.time())),
+                (clean_num, range_name or "Unknown", source or "Unknown", message, otp, received_at, rate_bdt, rate_usd, user_id, user_earned_bdt, provider or "", int(time.time())),
             )
             conn.execute(
                 "UPDATE numbers SET has_received_sms = 1 WHERE number = ?",
@@ -834,15 +837,15 @@ class BotDatabase:
             return {"services": by_service}
 
     def get_recent_traffic_rows(self, minutes: int = 60, limit: int = 3000) -> list[dict[str, Any]]:
-        """Return aggregated (source, number, range_name, cnt) rows for Network Traffic Radar."""
+        """Return aggregated (source, number, range_name, provider, cnt) rows for Network Traffic Radar."""
         cutoff = int(time.time()) - (minutes * 60) if minutes > 0 else 0
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT source, number, range_name, COUNT(*) AS cnt
+                SELECT source, number, range_name, provider, COUNT(*) AS cnt
                 FROM messages
                 WHERE created_at >= ?
-                GROUP BY source, number, range_name
+                GROUP BY source, number, range_name, provider
                 ORDER BY cnt DESC
                 LIMIT ?
                 """,
@@ -851,9 +854,9 @@ class BotDatabase:
             if not rows and minutes > 0:
                 rows = conn.execute(
                     """
-                    SELECT source, number, range_name, COUNT(*) AS cnt
+                    SELECT source, number, range_name, provider, COUNT(*) AS cnt
                     FROM messages
-                    GROUP BY source, number, range_name
+                    GROUP BY source, number, range_name, provider
                     ORDER BY cnt DESC
                     LIMIT ?
                     """,

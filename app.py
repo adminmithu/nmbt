@@ -168,6 +168,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                 rate_usd=rate_usd,
                 user_id=int(req_info["user_id"]),
                 user_earned_bdt=user_earn,
+                provider="mk",
             )
 
         async with tg_sem:
@@ -704,6 +705,7 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                     rate_usd=rate_usd,
                                     user_id=owner_id,
                                     user_earned_bdt=user_earn,
+                                    provider="miahsms",
                                 )
 
                             async with tg_sem:
@@ -888,6 +890,7 @@ async def _2oo9_console_loop(
                                 rate_usd=rate_usd,
                                 user_id=owner_id,
                                 user_earned_bdt=user_earn,
+                                provider=provider_key,
                             )
 
                         async with tg_sem:
@@ -954,6 +957,7 @@ async def _2oo9_console_loop(
                             rate_usd,
                             None,
                             0.0,
+                            provider_key,
                         ),
                     )
 

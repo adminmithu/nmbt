@@ -1629,6 +1629,7 @@ class TelegramBotHandler:
                     service_name="All Platforms",
                     changed=True,
                     requested_count=req_count,
+                    fallback_ranges=candidates[1:4],
                 )
                 return
 
@@ -2639,6 +2640,37 @@ class TelegramBotHandler:
                 await self.answer_callback(cb_id)
             return
 
+        if data.startswith("radar_get:"):
+            payload = data.split(":", 1)[1]
+            parts = payload.split("|", 2)
+            prov = parts[0].strip().lower() if len(parts) >= 1 else ""
+            rng_code = parts[1].strip() if len(parts) >= 2 else ""
+            svc_q = parts[2].strip() if len(parts) >= 3 else "All Platforms"
+            await self.answer_callback(cb_id, "⏳ Getting 2 numbers...")
+            if not rng_code:
+                return
+            pref_map = {"voltx": "VX:", "stex": "SX:", "miahsms": "MS:"}
+            cands = self._find_custom_range_candidates(rng_code)
+            if prov in pref_map:
+                target_rng = f"{pref_map[prov]}{rng_code}"
+                fallbacks = [c for c in cands if c != target_rng]
+            elif prov == "mk":
+                target_rng = rng_code
+                fallbacks = [c for c in cands if c != target_rng]
+            else:
+                target_rng = cands[0] if cands else rng_code
+                fallbacks = cands[1:] if len(cands) > 1 else []
+            await self._assign_and_reply(
+                chat_id,
+                user_id,
+                range_name=target_rng,
+                service_name=svc_q or "All Platforms",
+                changed=True,
+                requested_count=2,
+                fallback_ranges=fallbacks[:3],
+            )
+            return
+
         if data.startswith("wm_toggle:") and self._is_admin(user_id):
             method = data.split(":", 1)[1]
             if method in _WITHDRAW_METHODS:
@@ -3079,6 +3111,7 @@ class TelegramBotHandler:
         changed: bool = False,
         edit_message_id: int | None = None,
         requested_count: int | None = None,
+        fallback_ranges: list[str] | None = None,
     ) -> None:
         user_limit = max(1, min(15, requested_count)) if requested_count is not None else self.db.get_user_number_limit(user_id)
         if not is_admin:
@@ -3127,6 +3160,18 @@ class TelegramBotHandler:
         target_range = await self._pick_2oo9_range(api_client, prefix, range_name, svc)
         loading_msg_id: int | None = None
         if not target_range:
+            if fallback_ranges:
+                await self._assign_and_reply(
+                    chat_id,
+                    user_id,
+                    range_name=fallback_ranges[0],
+                    service_name=service_name,
+                    changed=changed,
+                    edit_message_id=loading_msg_id or edit_message_id,
+                    requested_count=requested_count,
+                    fallback_ranges=fallback_ranges[1:],
+                )
+                return
             if loading_task:
                 loading_res = await loading_task
                 loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
@@ -3153,6 +3198,18 @@ class TelegramBotHandler:
             loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
         success_items = [r for r in batch_results if isinstance(r, dict)]
         if not success_items:
+            if fallback_ranges:
+                await self._assign_and_reply(
+                    chat_id,
+                    user_id,
+                    range_name=fallback_ranges[0],
+                    service_name=service_name,
+                    changed=changed,
+                    edit_message_id=loading_msg_id or edit_message_id,
+                    requested_count=requested_count,
+                    fallback_ranges=fallback_ranges[1:],
+                )
+                return
             first_err = next((r for r in batch_results if isinstance(r, StexSMSError)), None)
             err_msg = (
                 f"⚠️ {api_client.provider_label} ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
@@ -3249,6 +3306,7 @@ class TelegramBotHandler:
         changed: bool = False,
         edit_message_id: int | None = None,
         requested_count: int | None = None,
+        fallback_ranges: list[str] | None = None,
     ) -> None:
         is_admin = self._is_admin(user_id)
         svc = service_name or self._user_service.get(user_id) or "Any Service"
@@ -3635,6 +3693,7 @@ class TelegramBotHandler:
                 changed=changed,
                 edit_message_id=edit_message_id,
                 requested_count=requested_count,
+                fallback_ranges=fallback_ranges,
             )
             return
 
@@ -3652,6 +3711,7 @@ class TelegramBotHandler:
                 changed=changed,
                 edit_message_id=edit_message_id,
                 requested_count=requested_count,
+                fallback_ranges=fallback_ranges,
             )
             return
 
@@ -3815,6 +3875,7 @@ class TelegramBotHandler:
             svc = self._normalize_radar_service(str(r.get("source") or ""))
             num = str(r.get("number") or "")
             rname = str(r.get("range_name") or "")
+            prov = str(r.get("provider") or "").strip().lower()
             flag, cty_disp, cty_key = self._resolve_radar_country(rname, num)
             rng_code = self._normalize_radar_range(num, rname)
 
@@ -3823,7 +3884,8 @@ class TelegramBotHandler:
             cty_map = cty_totals.setdefault(svc, {})
             cty_map[cty_key] = cty_map.get(cty_key, 0) + cnt
             rng_map = rng_totals.setdefault((svc, cty_key), {})
-            rng_map[rng_code] = rng_map.get(rng_code, 0) + cnt
+            rng_key = (rng_code, prov)
+            rng_map[rng_key] = rng_map.get(rng_key, 0) + cnt
 
         sorted_svcs = sorted(svc_totals.items(), key=lambda x: x[1], reverse=True)
         return {
@@ -3891,29 +3953,41 @@ class TelegramBotHandler:
             f"👑 <b>Ranges for</b> {html.escape(svc_name)} - {flag} {html.escape(cty_key)}",
             "",
             (
-                "Click on any range below to get an instant tap-to-copy message!"
+                "Tap any range below to instantly get <b>2 numbers</b> from that live panel!"
                 if sorted_rngs
                 else f"<i>No ranges found for {html.escape(cty_disp)}.</i>"
             ),
         ]
         buttons: list[list[dict[str, Any]]] = []
-        for rng_code, cnt in sorted_rngs:
+        for (rng_code, prov), cnt in sorted_rngs:
             buttons.append([{
                 "text": f"📶 {rng_code} ({cnt})",
-                "copy_text": {"text": rng_code},
+                "callback_data": f"radar_get:{prov}|{rng_code}|{svc_name[:20]}",
                 "style": "success",
             }])
         buttons.append([{"text": "⬅️ Back", "callback_data": f"radar_svc:{svc_name[:48]}", "style": "danger"}])
         return "\n".join(lines), {"inline_keyboard": buttons}
 
     def _find_custom_range_candidates(self, raw_input: str) -> list[str]:
-        """Match a user prefix/range (e.g. 26136XXX, 880, 225070, 5115) against active enabled panels."""
+        """Match a user prefix/range (e.g. 26136XXX, 880, 225070, 5115) against active enabled panels,
+        prioritizing panels that actually received live OTPs for that range in the last 60 min."""
         raw = raw_input.strip().lstrip("+").upper()
         digits = "".join(ch for ch in raw if ch.isdigit())
         if not digits:
             return []
 
-        scored: list[tuple[int, int, int, str]] = []
+        live_prov_hits: dict[str, int] = {}
+        for tr in self.db.get_recent_traffic_rows(minutes=60, limit=1500):
+            prov = str(tr.get("provider") or "").strip().lower()
+            if not prov:
+                continue
+            tr_digits = "".join(ch for ch in str(tr.get("number") or "") if ch.isdigit())
+            if not tr_digits:
+                continue
+            if tr_digits == digits or tr_digits.startswith(digits) or digits.startswith(tr_digits):
+                live_prov_hits[prov] = live_prov_hits.get(prov, 0) + int(tr.get("cnt") or 0)
+
+        scored: list[tuple[int, int, int, int, str]] = []
         for row in self.db.get_dynamic_ranges():
             if not row.get("is_active", 1):
                 continue
@@ -3923,46 +3997,52 @@ class TelegramBotHandler:
             if rc.startswith("VX:"):
                 if not self._is_voltx_enabled():
                     continue
+                prov_key = "voltx"
                 bare = rc[3:]
             elif rc.startswith("SX:"):
                 if not self._is_stex_enabled():
                     continue
+                prov_key = "stex"
                 bare = rc[3:]
             elif rc.startswith("MS:"):
                 if not self._is_miahsms_enabled():
                     continue
+                prov_key = "miahsms"
                 bare = rc[3:]
             else:
                 if not self._is_mk_enabled():
                     continue
+                prov_key = "mk"
                 bare = rc
 
             row_digits = "".join(ch for ch in bare if ch.isdigit())
             if not row_digits:
                 continue
+            live_rank = -live_prov_hits.get(prov_key, 0)
             is_exc = 0 if "excellent" in str(row.get("health") or "").lower() else 1
             if row_digits == digits or bare.upper() == raw:
-                scored.append((0, is_exc, len(row_digits), rc))
+                scored.append((live_rank, 0, is_exc, len(row_digits), rc))
             elif row_digits.startswith(digits):
-                scored.append((1, is_exc, len(row_digits), rc))
+                scored.append((live_rank, 1, is_exc, len(row_digits), rc))
             elif digits.startswith(row_digits):
-                scored.append((2, is_exc, -len(row_digits), rc))
+                scored.append((live_rank, 2, is_exc, -len(row_digits), rc))
 
-        scored.sort(key=lambda x: (x[0], x[1], x[2]))
-        candidates = [item[3] for item in scored]
+        scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+        candidates = [item[4] for item in scored]
 
         rng_val = raw if raw.endswith("X") else f"{digits}XXX"
-        fallbacks: list[str] = []
+        fallbacks: list[tuple[int, str]] = []
         if self._is_voltx_enabled():
-            fallbacks.append(f"VX:{rng_val}")
+            fallbacks.append((-live_prov_hits.get("voltx", 0), f"VX:{rng_val}"))
         if self._is_stex_enabled():
-            fallbacks.append(f"SX:{rng_val}")
+            fallbacks.append((-live_prov_hits.get("stex", 0), f"SX:{rng_val}"))
         if self._is_miahsms_enabled():
-            fallbacks.append(f"MS:{rng_val}")
+            fallbacks.append((-live_prov_hits.get("miahsms", 0), f"MS:{rng_val}"))
         if self._is_mk_enabled():
-            fallbacks.append(digits)
+            fallbacks.append((-live_prov_hits.get("mk", 0), digits))
+        fallbacks.sort(key=lambda x: x[0])
 
-        for fb in fallbacks:
+        for _, fb in fallbacks:
             if fb not in candidates:
                 candidates.append(fb)
         return candidates
