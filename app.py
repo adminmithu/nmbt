@@ -182,7 +182,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                 logger.warning("Failed to deliver OTP to user %s: %s", req_info["user_id"], exc)
 
         async def _send_group() -> None:
-            if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+            if TELEGRAM_LOG_CHAT_ID and bot._is_mk_console_enabled() and db.get_setting("otp_group_enabled", "on") != "off":
                 try:
                     group_text, _ = format_otp_group_message(payload)
                     group_markup = otp_group_inline_keyboard(final_otp, bot.bot_username)
@@ -295,7 +295,7 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
     last_api_error: int | None = None
 
     while not stop_event.is_set():
-        if bot._is_mk_enabled():
+        if bot._is_mk_console_enabled():
             try:
                 acc = await bot.mk.access_list(limit=500)
                 items = bot._extract_items(acc)
@@ -386,7 +386,7 @@ async def _mk_monitor_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -
             try:
                 probe = await bot.mk.access_list(limit=10)
                 if bot._extract_items(probe):
-                    db.set_setting("api_mk_enabled", "on")
+                    db.set_setting("api_mk_number_enabled", "on")
                     db.set_setting("api_failover_active", "0")
                     bot._mk_consecutive_failures = 0
                     last_api_error = None
@@ -435,7 +435,7 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
     thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
 
     while not stop_event.is_set():
-        if bot._is_mk_enabled():
+        if bot._is_mk_console_enabled():
             # Group forwarding is optional; Live Radar recording runs whenever MK is ON.
             forward_to_group = bool(TELEGRAM_LOG_CHAT_ID) and db.get_setting("radar_group_enabled", "on") != "off"
             try:
@@ -539,7 +539,7 @@ async def _ivas_sync_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) ->
     """Sync IVAS assigned numbers & recent messages every 65s (within 10 req/min limit) when enabled."""
     thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
     while not stop_event.is_set():
-        if bot._is_ivas_enabled():
+        if bot._is_ivas_console_enabled():
             try:
                 await bot.sync_ivas_numbers()
                 res = await bot.ivas.get_messages(per_page=100)
@@ -562,7 +562,7 @@ async def _ivas_sync_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) ->
                         user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
                     code_count = await asyncio.to_thread(
                         db.save_message,
-                        num, src, msg_txt, otp, rec_at, rng_name, rate_bdt, rate_usd, owner_id, user_earn,
+                        num, src, msg_txt, otp, rec_at, rng_name, rate_bdt, rate_usd, owner_id, user_earn, "ivas",
                     )
                     payload = {"source": src, "number": num, "range_name": rng_name, "message": msg_txt}
                     if owner_id is not None:
@@ -606,7 +606,7 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
     seen_local: OrderedDict[str, None] = OrderedDict()
 
     while not stop_event.is_set():
-        if bot._is_miahsms_enabled():
+        if bot._is_miahsms_console_enabled():
             now_m = asyncio.get_running_loop().time()
             if (now_m - last_access_sync) >= 60.0:
                 last_access_sync = now_m
@@ -1079,7 +1079,7 @@ async def lifespan(app: FastAPI):
             _supervise(
                 "stex_console",
                 lambda: _2oo9_console_loop(
-                    bot, stop_event, "stex", lambda: bot.stex, bot._is_stex_enabled, bot.sync_stex_ranges
+                    bot, stop_event, "stex", lambda: bot.stex, bot._is_stex_console_enabled, bot.sync_stex_ranges
                 ),
             )
         )
@@ -1087,7 +1087,7 @@ async def lifespan(app: FastAPI):
             _supervise(
                 "voltx_console",
                 lambda: _2oo9_console_loop(
-                    bot, stop_event, "voltx", lambda: bot.voltx, bot._is_voltx_enabled, bot.sync_voltx_ranges
+                    bot, stop_event, "voltx", lambda: bot.voltx, bot._is_voltx_console_enabled, bot.sync_voltx_ranges
                 ),
             )
         )
@@ -1182,7 +1182,7 @@ async def ivas_webhook(request: Request) -> dict[str, Any]:
                 user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
             code_count = await asyncio.to_thread(
                 db.save_message,
-                num, src, msg_txt, otp, rec_at, rng_name, rate_bdt, rate_usd, owner_id, user_earn,
+                num, src, msg_txt, otp, rec_at, rng_name, rate_bdt, rate_usd, owner_id, user_earn, "ivas",
             )
             payload = {"source": src, "number": num, "range_name": rng_name, "message": msg_txt}
             if owner_id is not None:
@@ -1192,7 +1192,7 @@ async def ivas_webhook(request: Request) -> dict[str, Any]:
                     u_txt,
                     reply_markup=user_otp_inline_keyboard(otp or u_otp, added_tk=user_earn),
                 )
-            if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
+            if TELEGRAM_LOG_CHAT_ID and bot._is_ivas_console_enabled() and db.get_setting("otp_group_enabled", "on") != "off":
                 g_txt, g_otp = format_otp_group_message(payload)
                 await bot.send_message(
                     TELEGRAM_LOG_CHAT_ID,

@@ -490,7 +490,7 @@ def admin_panel_keyboard(
             [{"text": "Global Rate %", "style": "success"}, {"text": "User Rate %", "style": "success"}],
             [{"text": "Min Withdraw", "style": "success"}, {"text": "Withdraw Methods", "style": "primary"}],
             [{"text": "Lucky Code", "style": "success"}, {"text": "Number Timer", "style": "primary"}],
-            [{"text": "Reset User PIN", "style": "danger"}],
+            [{"text": "Reset User PIN", "style": "danger"}, {"text": "API Number", "style": "success"}],
             [{"text": "API Providers", "style": "primary"}, {"text": "Set Notice", "style": "primary"}],
             [{"text": "Broadcast", "style": "success"}, {"text": "Ban / Unban", "style": "danger"}],
             [{"text": "Hide / Show", "style": "primary"}, {"text": "Delete Range", "style": "danger"}],
@@ -553,6 +553,13 @@ class TelegramBotHandler:
         self._user_number_count: dict[int, int] = {}
         self._last_range: dict[int, str] = {}
         self._admin_hide_service: dict[int, str] = {}
+        self._apinum: dict[int, dict] = {}
+        # API Number: default shob API ON (one-time, admin OFF korle shetai thakbe)
+        if self.db.get_setting("api_default_on_v2", "") != "done":
+            for _prov in ("mk", "ivas", "miahsms", "stex", "voltx"):
+                self.db.set_setting(f"api_{_prov}_number_enabled", "on")
+                self.db.set_setting(f"api_{_prov}_console_enabled", "on")
+            self.db.set_setting("api_default_on_v2", "done")
         self._user_cc_removed: dict[int, bool] = {}
         self._last_num_action: dict[int, float] = {}
         self._started_at: float = time.monotonic()
@@ -832,19 +839,35 @@ class TelegramBotHandler:
         return self.db.get_setting("dead_guard_enabled", "on") != "off"
 
     def _is_mk_enabled(self) -> bool:
-        return self.mk.is_configured and self.db.get_setting("api_mk_enabled", "off") == "on"
+        return self.mk.is_configured and self.db.get_setting("api_mk_number_enabled", "on") != "off"
 
     def _is_ivas_enabled(self) -> bool:
-        return self.ivas.is_configured and self.db.get_setting("api_ivas_enabled", "off") == "on"
+        return self.ivas.is_configured and self.db.get_setting("api_ivas_number_enabled", "on") != "off"
 
     def _is_miahsms_enabled(self) -> bool:
-        return self.miahsms.is_configured and self.db.get_setting("api_miahsms_enabled", "off") == "on"
+        return self.miahsms.is_configured and self.db.get_setting("api_miahsms_number_enabled", "on") != "off"
 
     def _is_stex_enabled(self) -> bool:
-        return self.stex.is_configured and self.db.get_setting("api_stex_enabled", "off") == "on"
+        return self.stex.is_configured and self.db.get_setting("api_stex_number_enabled", "on") != "off"
 
     def _is_voltx_enabled(self) -> bool:
-        return self.voltx.is_configured and self.db.get_setting("api_voltx_enabled", "off") == "on"
+        return self.voltx.is_configured and self.db.get_setting("api_voltx_number_enabled", "on") != "off"
+
+    # API Providers = shudhu console + OTP group forward (API Number theke alada)
+    def _is_mk_console_enabled(self) -> bool:
+        return self.mk.is_configured and self.db.get_setting("api_mk_console_enabled", "on") != "off"
+
+    def _is_ivas_console_enabled(self) -> bool:
+        return self.ivas.is_configured and self.db.get_setting("api_ivas_console_enabled", "on") != "off"
+
+    def _is_miahsms_console_enabled(self) -> bool:
+        return self.miahsms.is_configured and self.db.get_setting("api_miahsms_console_enabled", "on") != "off"
+
+    def _is_stex_console_enabled(self) -> bool:
+        return self.stex.is_configured and self.db.get_setting("api_stex_console_enabled", "on") != "off"
+
+    def _is_voltx_console_enabled(self) -> bool:
+        return self.voltx.is_configured and self.db.get_setting("api_voltx_console_enabled", "on") != "off"
 
     def _is_failover_enabled(self) -> bool:
         return (
@@ -857,8 +880,8 @@ class TelegramBotHandler:
         """Auto-switch from MK Network to MiahSMS when MK is down and alert admins."""
         if not self._is_failover_enabled() or not self._is_mk_enabled():
             return False
-        self.db.set_setting("api_mk_enabled", "off")
-        self.db.set_setting("api_miahsms_enabled", "on")
+        self.db.set_setting("api_mk_number_enabled", "off")
+        self.db.set_setting("api_miahsms_number_enabled", "on")
         self.db.set_setting("api_failover_active", "1")
         self._hot_ranges_cache.clear()
         try:
@@ -895,11 +918,11 @@ class TelegramBotHandler:
         return {"inline_keyboard": rows}
 
     def _admin_api_providers_keyboard(self) -> dict[str, Any]:
-        mk_on = self._is_mk_enabled()
-        iv_on = self._is_ivas_enabled()
-        ms_on = self._is_miahsms_enabled()
-        sx_on = self._is_stex_enabled()
-        vx_on = self._is_voltx_enabled()
+        mk_on = self._is_mk_console_enabled()
+        iv_on = self._is_ivas_console_enabled()
+        ms_on = self._is_miahsms_console_enabled()
+        sx_on = self._is_stex_console_enabled()
+        vx_on = self._is_voltx_console_enabled()
         fo_on = self._is_failover_enabled()
         mk_cfg = "" if self.mk.is_configured else " (No Key)"
         iv_cfg = "" if self.ivas.is_configured else " (No Key)"
@@ -1183,9 +1206,33 @@ class TelegramBotHandler:
         )
 
     def _user_service_keyboard(self, dynamic_rows=None) -> dict[str, Any]:
+        rows = dynamic_rows if dynamic_rows is not None else self.db.get_dynamic_ranges()
+        enabled = self.db.get_enabled_services()
+        enabled_ranges = self.db.get_enabled_ranges()
+        hidden_ranges = self.db.get_hidden_ranges()
+        visible_svcs: set[str] = set()
+        for svc in enabled:
+            if svc == "Instagram":
+                visible_svcs.add(svc)  # Nigeria always shows
+                continue
+            countries = get_countries_for_service(
+                svc, dynamic_rows=rows,
+                include_mk=self._is_mk_enabled(),
+                include_miahsms=self._is_miahsms_enabled(),
+                include_stex=self._is_stex_enabled(),
+                include_voltx=self._is_voltx_enabled(),
+            )
+            if any(c.range_code in enabled_ranges and c.range_code not in hidden_ranges for c in countries):
+                visible_svcs.add(svc)
+                continue
+            if self._is_ivas_enabled() and any(
+                self._range_visible(f"IV:{r['range_name']}")
+                for r in self.db.list_all_ranges_stock() if int(r.get("avail") or 0) > 0
+            ):
+                visible_svcs.add(svc)
         return service_select_keyboard(
-            self.db.get_enabled_services(),
-            dynamic_rows if dynamic_rows is not None else self.db.get_dynamic_ranges(),
+            visible_svcs,
+            rows,
             hidden_services=self.db.get_hidden_services(),
         )
 
@@ -1449,7 +1496,7 @@ class TelegramBotHandler:
                 m_name = m.get("first_name") or "User"
                 disp = f"@{html.escape(m_uname)}" if m_uname else html.escape(m_name)
                 welcome_msg = (
-                    f"🎉 <b>Welcome {disp}!</b> You're now in <b>MK PRO OTP Group</b>.\n\n"
+                    f"🎉 <b>Welcome {disp}!</b> You're now in <b>MR PRIME OTP Group</b>.\n\n"
                     f"🤖 <b>Bot:</b> @{html.escape(bot_uname)}\n"
                     "⚡ Instant Numbers • Real-Time OTP • 24/7 Live\n\n"
                     f"Tap @{html.escape(bot_uname)} &amp; hit /start to get your number! 🚀"
@@ -1584,7 +1631,7 @@ class TelegramBotHandler:
                 f"{centered_line}\n"
                 "╚══════════════════════╝\n"
                 "━━━━━━━━━━━━━━━━━━━━\n"
-                "🚀 <b>Welcome to Prime Number Bot</b>\n"
+                "🚀 <b>Welcome to MR Prime Number Bot</b>\n"
                 "⚡ Super Fast OTP Delivery\n"
                 "🔒 100% Secure & Trusted Service\n"
                 "🌍 24/7 Support Available\n"
@@ -2796,10 +2843,29 @@ class TelegramBotHandler:
                     "⏳ <b>Number Timer (Admin Control)</b>\n"
                     f"Current: <b>{cur} min</b>\n\n"
                     "Number neyar por code na ashle kotokkhon active thakbe?\n"
-                    "Minute pathao, jemon <code>30</code> ba <code>60</code>. "
+                    "Niche button theke choose koro, ba <b>1–60</b> er moddhe "
+                    "icche moto minute type kore pathao, jemon <code>15</code>, <code>25</code>, <code>40</code>.\n"
                     "Timer bondho korte <code>0</code>."
                 ),
-                reply_markup=cancel_keyboard(),
+                reply_markup={
+                    "inline_keyboard": [
+                        [
+                            {"text": "1 min", "callback_data": "timer_set:1", "style": "primary"},
+                            {"text": "5 min", "callback_data": "timer_set:5", "style": "primary"},
+                            {"text": "10 min", "callback_data": "timer_set:10", "style": "primary"},
+                            {"text": "15 min", "callback_data": "timer_set:15", "style": "success"},
+                        ],
+                        [
+                            {"text": "20 min", "callback_data": "timer_set:20", "style": "primary"},
+                            {"text": "30 min", "callback_data": "timer_set:30", "style": "primary"},
+                            {"text": "45 min", "callback_data": "timer_set:45", "style": "primary"},
+                            {"text": "60 min", "callback_data": "timer_set:60", "style": "primary"},
+                        ],
+                        [
+                            {"text": "❌ Timer OFF", "callback_data": "timer_set:0", "style": "danger"},
+                        ],
+                    ]
+                },
             )
             return
 
@@ -2824,11 +2890,17 @@ class TelegramBotHandler:
             )
             return
 
+        if text == "API Number" and is_admin:
+            await self._send_apinum_apis(chat_id, user_id)
+            return
+
         if text == "API Providers" and is_admin:
             await self.send_message(
                 chat_id,
                 (
                     "🔌 <b>API Providers Control</b>\n"
+                    "Ekhane shudhu <b>console + OTP group forward</b> ON/OFF hobe. "
+                    "User er number er jonno alada <b>API Number</b> button ache.\n"
                     "Tap any provider to turn it <b>ON</b> or <b>OFF</b>."
                 ),
                 reply_markup=self._admin_api_providers_keyboard(),
@@ -3054,6 +3126,64 @@ class TelegramBotHandler:
             await self.answer_callback(cb_id)
             return
 
+
+        if data.startswith("apinum_") and self._is_admin(user_id):
+            await self.answer_callback(cb_id)
+            if data == "apinum_back_api":
+                await self._send_apinum_apis(chat_id, user_id)
+            elif data == "apinum_back_svc":
+                prov = (self._apinum.get(user_id) or {}).get("prov") or "mk"
+                await self._send_apinum_services(chat_id, user_id, prov)
+            elif data.startswith("apinum_toggle:"):
+                prov = data.split(":", 1)[1]
+                if prov in dict(self._APINUM_PROVIDERS):
+                    key = f"api_{prov}_number_enabled"
+                    new_val = "off" if self._provider_on(prov) else "on"
+                    self.db.set_setting(key, new_val)
+                    self._hot_ranges_cache.clear()
+                    name = dict(self._APINUM_PROVIDERS)[prov]
+                    await self.send_message(
+                        chat_id,
+                        f"{'✅' if new_val == 'on' else '❌'} <b>{name} {new_val.upper()}</b>"
+                        + (" — user ei API er number pabe." if new_val == "on"
+                           else " — user ei API er number pabe na, range auto hide."),
+                    )
+                    await self._send_apinum_apis(chat_id, user_id)
+            elif data.startswith("apinum_api:"):
+                prov = data.split(":", 1)[1]
+                if prov not in dict(self._APINUM_PROVIDERS) or not self._provider_on(prov):
+                    await self.send_message(chat_id, "⚠️ Ei API ekhon OFF. API Providers theke ON koro.")
+                else:
+                    await self._send_apinum_services(chat_id, user_id, prov)
+            elif data.startswith("apinum_svc:"):
+                sess = self._apinum.get(user_id) or {}
+                services = sess.get("services") or []
+                idx = int(data.split(":", 1)[1]) if data.split(":", 1)[1].isdigit() else -1
+                if 0 <= idx < len(services):
+                    await self._send_apinum_ranges(chat_id, user_id, services[idx])
+            elif data.startswith("apinum_range:"):
+                sess = self._apinum.get(user_id) or {}
+                ranges = sess.get("ranges") or []
+                idx = int(data.split(":", 1)[1]) if data.split(":", 1)[1].isdigit() else -1
+                prov = sess.get("prov") or "mk"
+                if 0 <= idx < len(ranges):
+                    if not self._provider_on(prov):
+                        await self.send_message(chat_id, "⚠️ Ei API ekhon OFF. API Providers theke ON koro.")
+                    else:
+                        self._user_service[user_id] = sess.get("svc") or "Any Service"
+                        await self._assign_and_reply(
+                            chat_id, user_id,
+                            range_name=ranges[idx][1],
+                            service_name=sess.get("svc"),
+                        )
+            return
+
+        if data.startswith("timer_set:") and self._is_admin(user_id):
+            await self.answer_callback(cb_id)
+            self._user_state.pop(user_id, None)
+            await self._process_number_timer(chat_id, data.split(":", 1)[1])
+            return
+
         if data.startswith("lookup_sms:") and self._is_admin(user_id):
             await self.answer_callback(cb_id)
             try:
@@ -3130,8 +3260,8 @@ class TelegramBotHandler:
                 if not self.mk.is_configured:
                     await self.answer_callback(cb_id, "⚠️ Set MK_API_KEY in Render Environment first!", show_alert=True)
                     return
-                new_val = "off" if self._is_mk_enabled() else "on"
-                self.db.set_setting("api_mk_enabled", new_val)
+                new_val = "off" if self._is_mk_console_enabled() else "on"
+                self.db.set_setting("api_mk_console_enabled", new_val)
                 self.db.set_setting("api_failover_active", "0")
                 self._mk_consecutive_failures = 0
                 await self.answer_callback(cb_id, f"MK Network: {new_val.upper()}")
@@ -3148,8 +3278,8 @@ class TelegramBotHandler:
                 if not self.miahsms.is_configured:
                     await self.answer_callback(cb_id, "⚠️ Set MIAHSMS_API_KEY in Render Environment first!", show_alert=True)
                     return
-                new_val = "off" if self._is_miahsms_enabled() else "on"
-                self.db.set_setting("api_miahsms_enabled", new_val)
+                new_val = "off" if self._is_miahsms_console_enabled() else "on"
+                self.db.set_setting("api_miahsms_console_enabled", new_val)
                 await self.answer_callback(cb_id, f"MiahSMS: {new_val.upper()}")
                 if new_val == "on":
                     asyncio.create_task(self.sync_miahsms_ranges())
@@ -3157,8 +3287,8 @@ class TelegramBotHandler:
                 if not self.stex.is_configured:
                     await self.answer_callback(cb_id, "⚠️ Set STEX_API_KEY in Render Environment first!", show_alert=True)
                     return
-                new_val = "off" if self._is_stex_enabled() else "on"
-                self.db.set_setting("api_stex_enabled", new_val)
+                new_val = "off" if self._is_stex_console_enabled() else "on"
+                self.db.set_setting("api_stex_console_enabled", new_val)
                 await self.answer_callback(cb_id, f"StexSMS: {new_val.upper()}")
                 if new_val == "on":
                     asyncio.create_task(self.sync_stex_ranges())
@@ -3166,8 +3296,8 @@ class TelegramBotHandler:
                 if not self.voltx.is_configured:
                     await self.answer_callback(cb_id, "⚠️ Set VOLTX_API_KEY in Render Environment first!", show_alert=True)
                     return
-                new_val = "off" if self._is_voltx_enabled() else "on"
-                self.db.set_setting("api_voltx_enabled", new_val)
+                new_val = "off" if self._is_voltx_console_enabled() else "on"
+                self.db.set_setting("api_voltx_console_enabled", new_val)
                 await self.answer_callback(cb_id, f"VoltxSMS: {new_val.upper()}")
                 if new_val == "on":
                     asyncio.create_task(self.sync_voltx_ranges())
@@ -3175,8 +3305,8 @@ class TelegramBotHandler:
                 if not self.ivas.is_configured:
                     await self.answer_callback(cb_id, "⚠️ Set IVAS_API_KEY in Render Environment first!", show_alert=True)
                     return
-                new_val = "off" if self._is_ivas_enabled() else "on"
-                self.db.set_setting("api_ivas_enabled", new_val)
+                new_val = "off" if self._is_ivas_console_enabled() else "on"
+                self.db.set_setting("api_ivas_console_enabled", new_val)
                 await self.answer_callback(cb_id, f"IVAS SMS: {new_val.upper()}")
                 if new_val == "on":
                     asyncio.create_task(self.sync_ivas_numbers())
@@ -4698,13 +4828,13 @@ class TelegramBotHandler:
             "",
             (
                 "Tap any range below to instantly get <b>2 numbers</b> from that <b>same live panel</b> "
-                "(VX / SX / MS / MK shown on each button)."
+                "(VX / SX / MS / MK / IVAS shown on each button)."
                 if sorted_rngs
                 else f"<i>No ranges found for {html.escape(cty_disp)}.</i>"
             ),
         ]
         buttons: list[list[dict[str, Any]]] = []
-        panel_tags = {"voltx": "VX", "stex": "SX", "miahsms": "MS", "mk": "MK"}
+        panel_tags = {"voltx": "VX", "stex": "SX", "miahsms": "MS", "mk": "MK", "ivas": "IVAS"}
         for (rng_code, prov), cnt in sorted_rngs:
             tag = panel_tags.get(prov, "AUTO")
             buttons.append([{
@@ -5126,7 +5256,7 @@ class TelegramBotHandler:
         draw = ImageDraw.Draw(canvas)
         font = ImageFont.load_default()
         draw.ellipse((30, 30, 390, 390), outline=(56, 189, 248, 120), width=5)
-        draw.text((120, 185), "MK PRIME NUMBER BOT", fill=(56, 189, 248, 150), font=font)
+        draw.text((120, 185), "MR PRIME NUMBER BOT", fill=(56, 189, 248, 150), font=font)
         draw.text((155, 215), "OFFICIAL REPORT", fill=(100, 116, 139, 150), font=font)
         buf = io.BytesIO()
         canvas.save(buf, format="PNG")
@@ -5788,16 +5918,131 @@ class TelegramBotHandler:
             reply_markup=self._admin_kb(),
         )
 
+
+    _APINUM_PROVIDERS = (
+        ("mk", "MK Network"),
+        ("ivas", "IVAS"),
+        ("miahsms", "MiahSMS"),
+        ("stex", "STEX"),
+        ("voltx", "VoltxSMS"),
+    )
+
+    def _provider_on(self, prov: str) -> bool:
+        return {
+            "mk": self._is_mk_enabled,
+            "ivas": self._is_ivas_enabled,
+            "miahsms": self._is_miahsms_enabled,
+            "stex": self._is_stex_enabled,
+            "voltx": self._is_voltx_enabled,
+        }[prov]()
+
+    def _apinum_ranges(self, prov: str, svc: str) -> list[tuple[str, str]]:
+        """(label, range_code) list for one provider + service. Admin bypasses Hide/Show."""
+        if prov == "ivas":
+            return [
+                (f"{r['range_name']} ({int(r.get('avail') or 0)})", f"IV:{r['range_name']}")
+                for r in self.db.list_all_ranges_stock()
+                if int(r.get("avail") or 0) > 0
+            ]
+        rows = get_countries_for_service(
+            svc,
+            dynamic_rows=self.db.get_dynamic_ranges(),
+            include_mk=prov == "mk",
+            include_miahsms=prov == "miahsms",
+            include_stex=prov == "stex",
+            include_voltx=prov == "voltx",
+        )
+        prefix = {"miahsms": "MS:", "stex": "SX:", "voltx": "VX:"}.get(prov, "")
+        out = []
+        for c in rows:
+            if prefix and not c.range_code.startswith(prefix):
+                continue
+            if prov == "mk" and ":" in c.range_code:
+                continue
+            out.append((f"{c.label} {c.range_code}", c.range_code))
+        return out
+
+    async def _send_apinum_apis(self, chat_id: int, user_id: int) -> None:
+        rows = []
+        for k, name in self._APINUM_PROVIDERS:
+            on = self._provider_on(k)
+            rows.append([{
+                "text": f"{'✅' if on else '❌'} {name} — {'ON' if on else 'OFF'}",
+                "callback_data": f"apinum_toggle:{k}",
+                "style": "success" if on else "danger",
+            }])
+        await self.send_message(
+            chat_id,
+            (
+                "📡 <b>API Number (Admin Only)</b>\n"
+                "Default shob API <b>ON</b> thake.\n"
+                "Ekta API <b>OFF</b> korle user shei API er number pabe na, ar "
+                "Get Number er service/country theke shei API er range auto hide hoye jabe.\n"
+                "API te chap dile ON/OFF hobe:"
+            ),
+            reply_markup={"inline_keyboard": rows},
+        )
+
+    async def _send_apinum_services(self, chat_id: int, user_id: int, prov: str) -> None:
+        name = dict(self._APINUM_PROVIDERS)[prov]
+        if prov == "ivas":
+            services = [s for s in SERVICE_CHOICES]
+        else:
+            services = [s for s in get_all_services(self.db.get_dynamic_ranges()) if self._apinum_ranges(prov, s)]
+        self._apinum[user_id] = {"prov": prov, "services": services}
+        if not services:
+            await self.send_message(
+                chat_id,
+                f"📡 <b>{name}</b>\n\n⚠️ Ei API te ekhon kono service/range nai. Console sync hole ashbe.",
+                reply_markup={"inline_keyboard": [[{"text": "⬅️ Back", "callback_data": "apinum_back_api", "style": "danger"}]]},
+            )
+            return
+        rows = []
+        for i in range(0, len(services), 2):
+            rows.append([
+                {"text": svc, "callback_data": f"apinum_svc:{j}", "style": "primary"}
+                for j, svc in enumerate(services[i:i + 2], start=i)
+            ])
+        rows.append([{"text": "⬅️ Back", "callback_data": "apinum_back_api", "style": "danger"}])
+        await self.send_message(
+            chat_id,
+            f"📡 <b>{name}</b> — Service choose koro",
+            reply_markup={"inline_keyboard": rows},
+        )
+
+    async def _send_apinum_ranges(self, chat_id: int, user_id: int, svc: str) -> None:
+        sess = self._apinum.get(user_id) or {}
+        prov = sess.get("prov") or "mk"
+        name = dict(self._APINUM_PROVIDERS)[prov]
+        ranges = self._apinum_ranges(prov, svc)[:60]
+        sess["svc"] = svc
+        sess["ranges"] = ranges
+        self._apinum[user_id] = sess
+        if not ranges:
+            await self.send_message(
+                chat_id,
+                f"📡 <b>{name} → {html.escape(svc)}</b>\n\n⚠️ Ei API te ei service er country/range ekhon nai.",
+                reply_markup={"inline_keyboard": [[{"text": "⬅️ Back", "callback_data": "apinum_back_svc", "style": "danger"}]]},
+            )
+            return
+        rows = [[{"text": label[:60], "callback_data": f"apinum_range:{i}", "style": "primary"}] for i, (label, _c) in enumerate(ranges)]
+        rows.append([{"text": "⬅️ Back", "callback_data": "apinum_back_svc", "style": "danger"}])
+        await self.send_message(
+            chat_id,
+            f"📡 <b>{name} → {html.escape(svc)}</b>\nCountry/range chap dile shudhu {name} thekei number ashbe:",
+            reply_markup={"inline_keyboard": rows},
+        )
+
     async def _process_number_timer(self, chat_id: int, raw: str) -> None:
         global _NUMBER_TIMER_MINUTES
         try:
             minutes = int(float(raw.strip()))
-            if minutes < 0 or minutes > 1440:
+            if minutes < 0 or minutes > 60:
                 raise ValueError
         except ValueError:
             await self.send_message(
                 chat_id,
-                "⚠️ Minute pathao, jemon <code>30</code>, <code>60</code>, bondho korte <code>0</code>",
+                "⚠️ <b>1–60</b> er moddhe minute pathao, jemon <code>15</code>, <code>25</code>, <code>60</code>. Bondho korte <code>0</code>",
                 reply_markup=self._admin_kb(),
             )
             return
@@ -5916,7 +6161,7 @@ class TelegramBotHandler:
 
         lines = [
             "========================================",
-            "PRIME NUMBER BOT - TEXT BACKUP",
+            "MR PRIME NUMBER BOT - TEXT BACKUP",
             f"Generated: {now_str}",
             "========================================",
             f"Total Users: {stats['total_users']}",
