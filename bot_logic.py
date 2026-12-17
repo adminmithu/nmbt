@@ -1324,6 +1324,16 @@ class TelegramBotHandler:
                     "nigeria" in rname.lower() or "234" in rname
                 ):
                     candidates.append(f"IV:{rname}")
+        # MK website e number thakleo access-list sync e Nigeria range na thakte pare;
+        # Custom e 2347XXX dile number ashe, tai ON API gulor jonno ei pattern fallback.
+        if self._is_mk_enabled():
+            candidates.append("2347XXX")
+        if self._is_miahsms_enabled():
+            candidates.append("MS:2347XXX")
+        if self._is_stex_enabled():
+            candidates.append("SX:2347XXX")
+        if self._is_voltx_enabled():
+            candidates.append("VX:2347XXX")
         # De-duplicate, keep order.
         seen: set[str] = set()
         out: list[str] = []
