@@ -4167,6 +4167,24 @@ class TelegramBotHandler:
                 forced_provider = "ivas"
                 range_name = range_name[3:]
 
+        # API Number: shudhu ON API thekei number jabe (1ta ON thakle shudhu shetai)
+        _prov_key = forced_provider or "mk"
+        if not self._provider_on(_prov_key):
+            if fallback_ranges:
+                await self._assign_and_reply(
+                    chat_id, user_id, range_name=fallback_ranges[0],
+                    service_name=service_name, changed=changed,
+                    edit_message_id=edit_message_id, requested_count=requested_count,
+                    fallback_ranges=fallback_ranges[1:], _is_fallback=True,
+                )
+            else:
+                await self.send_message(
+                    chat_id,
+                    "⚠️ Ei API ekhon OFF ache, tai number deya jacche na. ON API theke try koro.",
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
+                )
+            return
+
         async def _try_fallback(edit_id: int | None = None) -> bool:
             """Try the next range/API (e.g. Nigeria on another panel)."""
             if not fallback_ranges:
@@ -5971,6 +5989,11 @@ class TelegramBotHandler:
                 "callback_data": f"apinum_toggle:{k}",
                 "style": "success" if on else "danger",
             }])
+        rows.append([{
+            "text": f"🌐 MK Link: {self._mk_domain_label()}",
+            "callback_data": "api_mk_url",
+            "style": "primary",
+        }])
         await self.send_message(
             chat_id,
             (
