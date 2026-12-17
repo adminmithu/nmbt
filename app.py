@@ -54,9 +54,33 @@ DB_PATH = os.getenv("DB_PATH", "bot.db").strip()
 db = BotDatabase(DB_PATH)
 
 
+def _provider_rate(range_code: str = "", number: str = "") -> tuple[float, float]:
+    """Provider payout: live API-captured rate first, static table fallback."""
+    live = db.get_provider_rate(range_code, number)
+    if live > 0:
+        return live, round(live / 100.0, 5)
+    return get_rate_for_number(range_code, number)
+
+
 async def _auto_cleanup_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) -> None:
     """Periodically auto-remove unused numbers, auto-hide dead ranges, and weekly-clean logs/cache (>7 days)."""
     while not stop_event.is_set():
+        try:
+            timer_min = int(float(db.get_setting("number_timer_minutes", "60") or 60))
+        except ValueError:
+            timer_min = 60
+        if timer_min > 0:
+            expired = db.release_expired_assignments(timer_min)
+            for item in expired:
+                if item.get("user_id"):
+                    try:
+                        await bot.send_message(
+                            int(item["user_id"]),
+                            f"⏳ Number <code>+{item['number']}</code> expired ({timer_min} min, no code). "
+                            "Please Get Number again.",
+                        )
+                    except Exception:
+                        pass
         if AUTO_REMOVE_UNUSED_MINUTES > 0:
             removed = db.cleanup_unused_numbers(AUTO_REMOVE_UNUSED_MINUTES)
             if removed:
@@ -82,7 +106,7 @@ async def _auto_cleanup_loop(bot: TelegramBotHandler, stop_event: asyncio.Event)
             except Exception as exc:
                 logger.warning("Dead range guard error: %s", exc)
         try:
-            await asyncio.wait_for(stop_event.wait(), timeout=300)
+            await asyncio.wait_for(stop_event.wait(), timeout=60)
         except asyncio.TimeoutError:
             pass
 
@@ -110,7 +134,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
         svc = str(req_info["service_name"] or "Service")
 
         range_code = str(req_info.get("range_code", "") or "")
-        rate_bdt, rate_usd = get_rate_for_number(range_code, num)
+        rate_bdt, rate_usd = _provider_rate(range_code, num)
         global_pct_raw = db.get_setting("global_rate_pct", "off").strip().lower()
         if global_pct_raw not in ("", "off"):
             try:
@@ -119,7 +143,7 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                 default_user_bdt = get_default_user_rate(range_code, num)
         else:
             default_user_bdt = get_default_user_rate(range_code, num)
-        base_earn = db.get_effective_user_rate(range_code, default_user_bdt)
+        base_earn = db.get_effective_user_rate(range_code, default_user_bdt, num)
         user_mult = db.get_user_rate_multiplier(int(req_info["user_id"]))
         user_earn = round(base_earn * user_mult, 2)
 
@@ -129,7 +153,22 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
             "range_name": country,
             "message": full_sms or str(otp or ""),
         }
-        user_text, user_otp = format_user_otp_message(payload)
+        # Save first so the circled counter (❶ ❷ ❸…) includes this code.
+        code_count = await asyncio.to_thread(
+            db.save_message,
+            number=num,
+            source=svc,
+            message=full_sms or f"OTP: {otp or ''}",
+            otp=otp,
+            received_at=str(m.get("received_at") or ""),
+            range_name=country,
+            rate_bdt=rate_bdt,
+            rate_usd=rate_usd,
+            user_id=int(req_info["user_id"]),
+            user_earned_bdt=user_earn,
+            provider="mk",
+        )
+        user_text, user_otp = format_user_otp_message(payload, code_count=code_count)
         final_otp = otp or user_otp
 
         async def _send_user() -> None:
@@ -156,23 +195,10 @@ async def _mk_status_poll_loop(bot: TelegramBotHandler, stop_event: asyncio.Even
                 except Exception as exc:
                     logger.warning("Failed to deliver OTP to group %s: %s", TELEGRAM_LOG_CHAT_ID, exc)
 
-        def _persist() -> None:
-            db.save_message(
-                number=num,
-                source=svc,
-                message=full_sms or f"OTP: {otp or ''}",
-                otp=otp,
-                received_at=str(m.get("received_at") or ""),
-                range_name=country,
-                rate_bdt=rate_bdt,
-                rate_usd=rate_usd,
-                user_id=int(req_info["user_id"]),
-                user_earned_bdt=user_earn,
-                provider="mk",
-            )
-
         async with tg_sem:
-            await asyncio.gather(_send_user(), _send_group(), asyncio.to_thread(_persist))
+            await asyncio.gather(_send_user(), _send_group())
+        user_earn = await bot.apply_lucky_code(int(req_info["user_id"]), user_earn)
+        await bot.notify_withdraw_unlocked(int(req_info["user_id"]), user_earn)
 
     while not stop_event.is_set():
         active_reqs = await asyncio.to_thread(db.get_active_mk_requests)
@@ -409,11 +435,9 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
     thread_id = int(TELEGRAM_THREAD_ID) if TELEGRAM_THREAD_ID.isdigit() else None
 
     while not stop_event.is_set():
-        if (
-            bot._is_mk_enabled()
-            and TELEGRAM_LOG_CHAT_ID
-            and db.get_setting("radar_group_enabled", "on") != "off"
-        ):
+        if bot._is_mk_enabled():
+            # Group forwarding is optional; Live Radar recording runs whenever MK is ON.
+            forward_to_group = bool(TELEGRAM_LOG_CHAT_ID) and db.get_setting("radar_group_enabled", "on") != "off"
             try:
                 radar_data = await bot.mk.radar(limit=20, charts=False)
                 items = bot._extract_items(radar_data)
@@ -434,9 +458,28 @@ async def _mk_radar_forward_loop(bot: TelegramBotHandler, stop_event: asyncio.Ev
                     if seeded and _is_radar_item_fresh(it, max_age_seconds=30):
                         new_items.append(it)
 
+                # Record every fresh MK feed OTP for Live Radar (so e.g. Instagram codes seen in the
+                # OTP group also appear in Live Radar and in Auto Smart Routing live activity).
+                for it in new_items:
+                    try:
+                        rng_val = str(it.get("range") or it.get("range_code") or it.get("range_name") or "").strip()
+                        sms_val = str(it.get("message") or it.get("full_sms") or it.get("sms") or "")
+                        num_val = str(it.get("number") or it.get("masked_number") or "").strip()
+                        # Prefer the range code (e.g. 26136XXX); masked numbers like 26136***12 break prefix math
+                        rec_num = rng_val if any(ch.isdigit() for ch in rng_val) else num_val
+                        if rec_num:
+                            db.add_radar_hit(
+                                _infer_radar_service(it, sms_val),
+                                rec_num,
+                                str(it.get("country") or rng_val or "Unknown"),
+                                "mk",
+                            )
+                    except Exception as rec_exc:
+                        logger.debug("radar hit record failed: %s", rec_exc)
+
                 if not seeded:
                     seeded = True
-                else:
+                elif forward_to_group:
                     now_mono = time.monotonic()
                     sent_this_tick: set[tuple[str, str]] = set()
                     for it in reversed(new_items):
@@ -511,19 +554,19 @@ async def _ivas_sync_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) ->
                         continue
                     otp = extract_otp(msg_txt)
                     owner_id = await asyncio.to_thread(db.get_number_owner, num)
-                    rate_bdt, rate_usd = get_rate_for_number(rng_name, num)
+                    rate_bdt, rate_usd = _provider_rate(rng_name, num)
                     user_earn = 0.0
                     if owner_id is not None:
                         default_user_bdt = get_default_user_rate(rng_name, num)
-                        base_earn = db.get_effective_user_rate(rng_name, default_user_bdt)
+                        base_earn = db.get_effective_user_rate(rng_name, default_user_bdt, num)
                         user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
-                    await asyncio.to_thread(
+                    code_count = await asyncio.to_thread(
                         db.save_message,
                         num, src, msg_txt, otp, rec_at, rng_name, rate_bdt, rate_usd, owner_id, user_earn,
                     )
                     payload = {"source": src, "number": num, "range_name": rng_name, "message": msg_txt}
                     if owner_id is not None:
-                        u_txt, u_otp = format_user_otp_message(payload)
+                        u_txt, u_otp = format_user_otp_message(payload, code_count=code_count)
                         await bot.send_message(
                             owner_id,
                             u_txt,
@@ -537,6 +580,9 @@ async def _ivas_sync_loop(bot: TelegramBotHandler, stop_event: asyncio.Event) ->
                             reply_markup=otp_group_inline_keyboard(otp or g_otp, bot.bot_username),
                             message_thread_id=thread_id,
                         )
+                    if owner_id is not None:
+                        user_earn = await bot.apply_lucky_code(owner_id, user_earn)
+                        await bot.notify_withdraw_unlocked(owner_id, user_earn)
             except IVASError as exc:
                 logger.warning("IVAS sync error (%s): %s", exc.status_code, exc.message)
             except Exception as exc:
@@ -645,7 +691,7 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                             }
 
                             req_info = num_to_req.get(num)
-                            rate_bdt, rate_usd = get_rate_for_number(rng_code, num)
+                            rate_bdt, rate_usd = _provider_rate(rng_code, num)
                             owner_id: int | None = None
                             user_earn = 0.0
                             if req_info:
@@ -658,16 +704,32 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                         default_user_bdt = get_default_user_rate(rng_code, num)
                                 else:
                                     default_user_bdt = get_default_user_rate(rng_code, num)
-                                base_earn = db.get_effective_user_rate(rng_code, default_user_bdt)
+                                base_earn = db.get_effective_user_rate(rng_code, default_user_bdt, num)
                                 user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
                                 if svc in ("", "Service", "Unknown") and req_info.get("service_name") and req_info.get("service_name") != "Any Service":
                                     payload["source"] = str(req_info["service_name"])
+
+                            # Save first so the circled counter (❶ ❷ ❸…) includes this code.
+                            code_count = await asyncio.to_thread(
+                                db.save_message,
+                                number=num,
+                                source=payload["source"],
+                                message=msg_txt or f"OTP: {final_otp or ''}",
+                                otp=final_otp,
+                                received_at=str(item.get("time") or ""),
+                                range_name=country,
+                                rate_bdt=rate_bdt,
+                                rate_usd=rate_usd,
+                                user_id=owner_id,
+                                user_earned_bdt=user_earn,
+                                provider="miahsms",
+                            )
 
                             async def _send_user() -> None:
                                 if owner_id is None:
                                     return
                                 try:
-                                    user_text, u_otp = format_user_otp_message(payload)
+                                    user_text, u_otp = format_user_otp_message(payload, code_count=code_count)
                                     await bot.send_message(
                                         owner_id,
                                         user_text,
@@ -693,24 +755,11 @@ async def _miahsms_console_loop(bot: TelegramBotHandler, stop_event: asyncio.Eve
                                     except Exception as exc:
                                         logger.warning("Failed to forward MiahSMS OTP to group: %s", exc)
 
-                            def _persist() -> None:
-                                db.save_message(
-                                    number=num,
-                                    source=payload["source"],
-                                    message=msg_txt or f"OTP: {final_otp or ''}",
-                                    otp=final_otp,
-                                    received_at=str(item.get("time") or ""),
-                                    range_name=country,
-                                    rate_bdt=rate_bdt,
-                                    rate_usd=rate_usd,
-                                    user_id=owner_id,
-                                    user_earned_bdt=user_earn,
-                                    provider="miahsms",
-                                )
-
                             async with tg_sem:
                                 await asyncio.gather(_send_user(), _send_group())
-                            asyncio.create_task(asyncio.to_thread(_persist))
+                            if owner_id is not None:
+                                user_earn = await bot.apply_lucky_code(owner_id, user_earn)
+                                await bot.notify_withdraw_unlocked(owner_id, user_earn)
 
                         await asyncio.gather(*(_process_item(it) for it in otps), return_exceptions=True)
 
@@ -840,7 +889,7 @@ async def _2oo9_console_loop(
                         svc_from_msg = _infer_radar_service({}, msg_txt)
                         svc = svc_from_msg if svc_from_msg != "SMS" else str(item.get("sid") or req_info.get("service_name") or "Service")
                         final_otp = extract_otp(msg_txt)
-                        rate_bdt, rate_usd = get_rate_for_number(rng_code, num)
+                        rate_bdt, rate_usd = _provider_rate(rng_code, num)
                         global_pct_raw = db.get_setting("global_rate_pct", "off").strip().lower()
                         if global_pct_raw not in ("", "off"):
                             try:
@@ -849,13 +898,29 @@ async def _2oo9_console_loop(
                                 default_user_bdt = get_default_user_rate(rng_code, num)
                         else:
                             default_user_bdt = get_default_user_rate(rng_code, num)
-                        base_earn = db.get_effective_user_rate(rng_code, default_user_bdt)
+                        base_earn = db.get_effective_user_rate(rng_code, default_user_bdt, num)
                         user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
                         payload = {"source": svc, "number": num, "range_name": country, "message": msg_txt}
 
+                        # Save first so the circled counter (❶ ❷ ❸…) includes this code.
+                        code_count = await asyncio.to_thread(
+                            db.save_message,
+                            number=num,
+                            source=svc,
+                            message=msg_txt,
+                            otp=final_otp,
+                            received_at=str(item.get("time") or ""),
+                            range_name=country,
+                            rate_bdt=rate_bdt,
+                            rate_usd=rate_usd,
+                            user_id=owner_id,
+                            user_earned_bdt=user_earn,
+                            provider=provider_key,
+                        )
+
                         async def _send_u() -> None:
                             try:
-                                u_txt, u_otp = format_user_otp_message(payload)
+                                u_txt, u_otp = format_user_otp_message(payload, code_count=code_count)
                                 await bot.send_message(
                                     owner_id,
                                     u_txt,
@@ -878,23 +943,10 @@ async def _2oo9_console_loop(
                                 except Exception as exc:
                                     logger.warning("StexSMS user group post failed: %s", exc)
 
-                        def _persist_u() -> None:
-                            db.save_message(
-                                number=num,
-                                source=svc,
-                                message=msg_txt,
-                                otp=final_otp,
-                                received_at=str(item.get("time") or ""),
-                                range_name=country,
-                                rate_bdt=rate_bdt,
-                                rate_usd=rate_usd,
-                                user_id=owner_id,
-                                user_earned_bdt=user_earn,
-                                provider=provider_key,
-                            )
-
                         async with tg_sem:
-                            await asyncio.gather(_send_u(), _send_g(), asyncio.to_thread(_persist_u))
+                            await asyncio.gather(_send_u(), _send_g())
+                        user_earn = await bot.apply_lucky_code(owner_id, user_earn)
+                        await bot.notify_withdraw_unlocked(owner_id, user_earn)
 
                     await asyncio.gather(*(_deliver_stex_user(it) for it in otps), return_exceptions=True)
 
@@ -925,7 +977,7 @@ async def _2oo9_console_loop(
                     c_name = country_for_range(clean_digits or rng)
                     _, c_disp = format_country_with_flag(c_name, clean_digits or rng)
                     otp_val = extract_otp(msg_txt)
-                    rate_bdt, rate_usd = get_rate_for_number(rng, clean_digits or rng)
+                    rate_bdt, rate_usd = _provider_rate(rng, clean_digits or rng)
 
                     async def _send_hit_group() -> None:
                         if TELEGRAM_LOG_CHAT_ID and db.get_setting("otp_group_enabled", "on") != "off":
@@ -1122,19 +1174,19 @@ async def ivas_webhook(request: Request) -> dict[str, Any]:
         if await asyncio.to_thread(db.mark_sms_id_seen, sms_key):
             otp = extract_otp(msg_txt)
             owner_id = await asyncio.to_thread(db.get_number_owner, num)
-            rate_bdt, rate_usd = get_rate_for_number(rng_name, num)
+            rate_bdt, rate_usd = _provider_rate(rng_name, num)
             user_earn = 0.0
             if owner_id is not None:
                 default_user_bdt = get_default_user_rate(rng_name, num)
-                base_earn = db.get_effective_user_rate(rng_name, default_user_bdt)
+                base_earn = db.get_effective_user_rate(rng_name, default_user_bdt, num)
                 user_earn = round(base_earn * db.get_user_rate_multiplier(owner_id), 2)
-            await asyncio.to_thread(
+            code_count = await asyncio.to_thread(
                 db.save_message,
                 num, src, msg_txt, otp, rec_at, rng_name, rate_bdt, rate_usd, owner_id, user_earn,
             )
             payload = {"source": src, "number": num, "range_name": rng_name, "message": msg_txt}
             if owner_id is not None:
-                u_txt, u_otp = format_user_otp_message(payload)
+                u_txt, u_otp = format_user_otp_message(payload, code_count=code_count)
                 await bot.send_message(
                     owner_id,
                     u_txt,
@@ -1148,6 +1200,9 @@ async def ivas_webhook(request: Request) -> dict[str, Any]:
                     reply_markup=otp_group_inline_keyboard(otp or g_otp, bot.bot_username),
                     message_thread_id=thread_id,
                 )
+            if owner_id is not None:
+                user_earn = await bot.apply_lucky_code(owner_id, user_earn)
+                await bot.notify_withdraw_unlocked(owner_id, user_earn)
 
     return {"ok": True}
 

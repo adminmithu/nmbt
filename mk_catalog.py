@@ -408,6 +408,12 @@ def format_country_with_flag(country: str, number: str = "") -> tuple[str, str]:
     return "🌍", clean
 
 
+# Prime's fallback when an API sends no provider rate:
+# provider (admin) gets 1.53 tk/code, user gets 1 tk/code, profit 0.53.
+# Admin can change both per country from Admin Panel -> Set Rate.
+DEFAULT_PROVIDER_RATE_BDT = 1.53
+DEFAULT_USER_RATE_BDT = 1.0
+
 RANGE_RATES: dict[str, tuple[float, float]] = {
     "393XXX": (0.32, 0.00315),
     "855XXX": (1.04, 0.01035),
@@ -462,7 +468,7 @@ def get_rate_for_number(range_code: str = "", number: str = "") -> tuple[float, 
                 best_rate = rate
         if best_prefix:
             return best_rate
-    return (0.0, 0.0)
+    return (DEFAULT_PROVIDER_RATE_BDT, round(DEFAULT_PROVIDER_RATE_BDT / 100.0, 5))
 
 
 DEFAULT_USER_RATES: dict[str, float] = {
@@ -519,5 +525,13 @@ def get_default_user_rate(range_code: str = "", number: str = "") -> float:
                 best_rate = rate
         if best_prefix and best_rate >= 0.0:
             return best_rate
-    mk_bdt, _ = get_rate_for_number(rc, number)
-    return round(mk_bdt / 2.0, 2)
+    # Known provider rate in the static table: user gets about half.
+    # Unknown (e.g. Nigeria): Prime's default user rate is 1 tk/code.
+    if rc in RANGE_RATES:
+        return round(RANGE_RATES[rc][0] / 2.0, 2)
+    digits = str(number or "").strip().lstrip("+")
+    for code, rate in RANGE_RATES.items():
+        prefix = code.rstrip("X")
+        if prefix and digits.startswith(prefix):
+            return round(rate[0] / 2.0, 2)
+    return DEFAULT_USER_RATE_BDT

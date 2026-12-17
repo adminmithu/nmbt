@@ -146,8 +146,26 @@ def format_otp_group_message(payload: dict[str, Any]) -> tuple[str, str | None]:
     return text, otp
 
 
-def format_user_otp_message(payload: dict[str, Any]) -> tuple[str, str | None]:
-    """Format an incoming SMS for the user's private bot inbox (flag + number + copy OTP button)."""
+def circled_code_count(count: int) -> str:
+    """Return a circled counter like ❶ ❷ ❸ … for the Nth code on a number."""
+    if count < 1:
+        return ""
+    if count <= 10:  # ❶-❿
+        return chr(0x2775 + count)
+    if count <= 20:  # ⓫-⓴
+        return chr(0x24EA + count - 10)
+    return f"({count})"
+
+
+def format_user_otp_message(
+    payload: dict[str, Any], code_count: int | None = None
+) -> tuple[str, str | None]:
+    """Format an incoming SMS for the user's private bot inbox (flag + number + copy OTP button).
+
+    code_count is how many codes this number has received for this user so
+    far (1 for the first); it is shown as a circled counter after the number,
+    e.g. "📱 🇳🇬 +2347012345678 ❶", then ❷, ❸, … for later codes.
+    """
     data = payload.get("data") or payload
     number = str(data.get("number") or "").strip().lstrip("+")
     range_name = str(data.get("range_name") or "")
@@ -156,9 +174,11 @@ def format_user_otp_message(payload: dict[str, Any]) -> tuple[str, str | None]:
     flag, _ = format_country_with_flag(range_name, number)
 
     num_display = f"+{number}" if number else "-"
+    counter = circled_code_count(code_count) if code_count else ""
+    suffix = f" {counter}" if counter else ""
     if otp:
-        return f"📱 {flag} <code>{_esc(num_display)}</code>", otp
-    return f"📱 {flag} <code>{_esc(num_display)}</code>\n<pre>{_esc(raw_msg)}</pre>", None
+        return f"📱 {flag} <code>{_esc(num_display)}</code>{suffix}", otp
+    return f"📱 {flag} <code>{_esc(num_display)}</code>{suffix}\n<pre>{_esc(raw_msg)}</pre>", None
 
 
 def generate_synthetic_radar_sms(

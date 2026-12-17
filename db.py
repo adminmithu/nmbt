@@ -201,6 +201,16 @@ class BotDatabase:
                     service_name TEXT PRIMARY KEY
                 );
 
+                -- Default-hide visibility: a service/country is shown to users
+                -- only after the admin turns it ON (row present here).
+                CREATE TABLE IF NOT EXISTS enabled_services (
+                    service_name TEXT PRIMARY KEY
+                );
+
+                CREATE TABLE IF NOT EXISTS enabled_ranges (
+                    range_code TEXT PRIMARY KEY
+                );
+
                 CREATE TABLE IF NOT EXISTS user_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER NOT NULL,
@@ -216,7 +226,8 @@ class BotDatabase:
                     services TEXT NOT NULL DEFAULT 'All Platforms',
                     health TEXT NOT NULL DEFAULT 'unknown',
                     is_active INTEGER NOT NULL DEFAULT 1,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    provider_rate REAL NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS custom_user_rates (
@@ -264,6 +275,17 @@ class BotDatabase:
                     ON messages (number, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_messages_source_range
                     ON messages (source, range_name, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS radar_hits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL DEFAULT 'Unknown',
+                    number TEXT NOT NULL DEFAULT '',
+                    range_name TEXT NOT NULL DEFAULT 'Unknown',
+                    provider TEXT NOT NULL DEFAULT 'mk',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_radar_hits_created
+                    ON radar_hits (created_at);
                 """
             )
             self._migrate_columns(conn)
@@ -276,6 +298,9 @@ class BotDatabase:
                 "number_limit": "INTEGER NOT NULL DEFAULT 1",
                 "balance_bdt": "REAL NOT NULL DEFAULT 0",
                 "rate_multiplier": "REAL NOT NULL DEFAULT 1.0",
+                "withdraw_pin_hash": "TEXT NOT NULL DEFAULT ''",
+                "pin_attempts": "INTEGER NOT NULL DEFAULT 0",
+                "pin_locked_until": "INTEGER NOT NULL DEFAULT 0",
             },
             "numbers": {
                 "status": "TEXT NOT NULL DEFAULT 'available'",
@@ -289,6 +314,9 @@ class BotDatabase:
                 "rate_usd": "REAL NOT NULL DEFAULT 0",
                 "user_id": "INTEGER",
                 "user_earned_bdt": "REAL NOT NULL DEFAULT 0",
+            },
+            "dynamic_ranges": {
+                "provider_rate": "REAL NOT NULL DEFAULT 0",
             },
             "mk_requests": {
                 "card_message_id": "INTEGER NOT NULL DEFAULT 0",
@@ -679,7 +707,14 @@ class BotDatabase:
         user_id: int | None = None,
         user_earned_bdt: float = 0.0,
         provider: str = "",
-    ) -> None:
+    ) -> int:
+        """Save an incoming SMS and return this user's code count on the number.
+
+        The count is 1 for the first code the user receives on this number,
+        2 for the second, and so on. It only counts codes since the number
+        was assigned to this user, so if the same number is assigned again
+        later the counter starts again from 1.
+        """
         clean_num = number.strip().lstrip("+")
         with self._connect() as conn:
             conn.execute(
@@ -712,6 +747,26 @@ class BotDatabase:
                     "INSERT INTO settings (key, value) VALUES ('total_earned_usd', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                     (f"{cur_u + rate_usd:.6f}",),
                 )
+            # Code count for this user on this number, since it was assigned
+            # to them (falls back to all of the user's codes on the number
+            # when there is no current assignment row).
+            if user_id is None:
+                return 0
+            assigned_at = 0
+            row_a = conn.execute(
+                "SELECT assigned_at FROM numbers WHERE number = ? AND assigned_to = ?",
+                (clean_num, user_id),
+            ).fetchone()
+            if row_a and row_a["assigned_at"]:
+                assigned_at = int(row_a["assigned_at"])
+            row_c = conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM messages
+                WHERE number = ? AND user_id = ? AND created_at >= ?
+                """,
+                (clean_num, user_id, assigned_at),
+            ).fetchone()
+            return int(row_c["c"]) if row_c else 1
 
     def save_synced_message(
         self,
@@ -836,32 +891,37 @@ class BotDatabase:
                 )
             return {"services": by_service}
 
-    def get_recent_traffic_rows(self, minutes: int = 60, limit: int = 3000) -> list[dict[str, Any]]:
-        """Return aggregated (source, number, range_name, provider, cnt) rows for Network Traffic Radar."""
-        cutoff = int(time.time()) - (minutes * 60) if minutes > 0 else 0
+    def add_radar_hit(self, source: str, number: str, range_name: str, provider: str = "mk") -> None:
+        """Record one live panel feed OTP (e.g. MK /radar item forwarded to the OTP group) for Live Radar.
+        These are NOT user deliveries, so they never touch messages / earnings. Rows older than 6h are pruned."""
+        now = int(time.time())
         with self._connect() as conn:
-            rows = conn.execute(
-                """
+            conn.execute(
+                "INSERT INTO radar_hits (source, number, range_name, provider, created_at) VALUES (?, ?, ?, ?, ?)",
+                (source or "Unknown", str(number or "").strip().lstrip("+"), range_name or "Unknown", provider or "mk", now),
+            )
+            conn.execute("DELETE FROM radar_hits WHERE created_at < ?", (now - 6 * 3600,))
+
+    def get_recent_traffic_rows(self, minutes: int = 60, limit: int = 3000) -> list[dict[str, Any]]:
+        """Return aggregated (source, number, range_name, provider, cnt) rows for Network Traffic Radar.
+        Combines OTPs delivered to bot users (messages) with live panel feed hits (radar_hits)."""
+        cutoff = int(time.time()) - (minutes * 60) if minutes > 0 else 0
+        union_sql = """
                 SELECT source, number, range_name, provider, COUNT(*) AS cnt
-                FROM messages
+                FROM (
+                    SELECT source, number, range_name, provider, created_at FROM messages
+                    UNION ALL
+                    SELECT source, number, range_name, provider, created_at FROM radar_hits
+                ) t
                 WHERE created_at >= ?
                 GROUP BY source, number, range_name, provider
                 ORDER BY cnt DESC
                 LIMIT ?
-                """,
-                (cutoff, limit),
-            ).fetchall()
+                """
+        with self._connect() as conn:
+            rows = conn.execute(union_sql, (cutoff, limit)).fetchall()
             if not rows and minutes > 0:
-                rows = conn.execute(
-                    """
-                    SELECT source, number, range_name, provider, COUNT(*) AS cnt
-                    FROM messages
-                    GROUP BY source, number, range_name, provider
-                    ORDER BY cnt DESC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+                rows = conn.execute(union_sql, (0, limit)).fetchall()
         return [dict(r) for r in rows]
 
     def reset_used_numbers(self) -> int:
@@ -938,6 +998,33 @@ class BotDatabase:
                 (cutoff,),
             )
             return cur.rowcount
+
+    def release_expired_assignments(self, max_age_minutes: int) -> list[dict[str, Any]]:
+        """Remove assigned numbers with no SMS after the admin-set timer."""
+        if max_age_minutes <= 0:
+            return []
+        cutoff = int(time.time()) - (max_age_minutes * 60)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT number, assigned_to FROM numbers
+                WHERE status = 'assigned' AND assigned_at IS NOT NULL
+                  AND assigned_at < ? AND COALESCE(has_received_sms, 0) = 0
+                """,
+                (cutoff,),
+            ).fetchall()
+            out = [{"number": r["number"], "user_id": r["assigned_to"]} for r in rows]
+            if out:
+                conn.execute(
+                    """
+                    UPDATE numbers
+                    SET status = 'removed', assigned_to = NULL, assigned_at = NULL
+                    WHERE status = 'assigned' AND assigned_at IS NOT NULL
+                      AND assigned_at < ? AND COALESCE(has_received_sms, 0) = 0
+                    """,
+                    (cutoff,),
+                )
+            return out
 
     def get_stats(self) -> dict[str, Any]:
         with self._connect() as conn:
@@ -1151,6 +1238,78 @@ class BotDatabase:
             )
             return cur.rowcount > 0
 
+    def set_custom_provider_rate(self, key: str, rate_bdt: float | None) -> None:
+        k = f"provider_rate:{key.strip().upper()}"
+        if rate_bdt is None:
+            with self._connect() as conn:
+                conn.execute("DELETE FROM settings WHERE key = ?", (k,))
+            self._settings_cache.pop(k, None)
+        else:
+            self.set_setting(k, str(round(float(rate_bdt), 4)))
+
+    def get_custom_provider_rates(self) -> dict[str, float]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM settings WHERE key LIKE 'provider_rate:%'"
+            ).fetchall()
+        out: dict[str, float] = {}
+        for r in rows:
+            try:
+                out[str(r["key"])[len("provider_rate:"):]] = float(r["value"])
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    def get_provider_rate(self, range_code: str = "", number: str = "") -> float:
+        """Provider payout (BDT/code) captured from API sync, 0 if API sends none."""
+        rc = str(range_code or "").strip().upper()
+        digits = "".join(ch for ch in str(number or "") if ch.isdigit())
+        # Admin-set provider rate wins over API-captured rate.
+        custom = self.get_custom_provider_rates()
+        if rc in custom:
+            return custom[rc]
+        bare_rc = rc
+        for pfx in ("MS:", "SX:", "VX:", "IV:"):
+            if bare_rc.startswith(pfx):
+                bare_rc = bare_rc[len(pfx):]
+                break
+        if bare_rc in custom:
+            return custom[bare_rc]
+        for key, val in custom.items():
+            if key.isalpha() and len(key) >= 3 and key in rc:
+                return val
+        best_len = -1
+        best = 0.0
+        for key, val in custom.items():
+            key_digits = key.rstrip("X")
+            if key_digits.isdigit() and len(key_digits) >= 2 and (
+                digits.startswith(key_digits)
+                or "".join(ch for ch in bare_rc if ch.isdigit()).startswith(key_digits)
+            ) and len(key_digits) > best_len:
+                best_len = len(key_digits)
+                best = val
+        if best > 0:
+            return best
+        for row in self.get_dynamic_ranges():
+            rate = float(row.get("provider_rate") or 0)
+            if rate <= 0:
+                continue
+            code = str(row.get("range_code") or "").strip().upper()
+            if code == rc:
+                return rate
+            bare = code
+            for pfx in ("MS:", "SX:", "VX:", "IV:"):
+                if bare.startswith(pfx):
+                    bare = bare[len(pfx):]
+                    break
+            if bare == rc:
+                return rate
+            key_digits = "".join(ch for ch in bare if ch.isdigit())
+            if digits and key_digits and digits.startswith(key_digits) and len(key_digits) > best_len:
+                best_len = len(key_digits)
+                best = rate
+        return best
+
     def get_hidden_ranges(self) -> set[str]:
         now_m = time.monotonic()
         if self._hidden_ranges_cache and (now_m - self._hidden_ranges_cache[0]) < 120.0:
@@ -1214,6 +1373,59 @@ class BotDatabase:
             conn.execute("INSERT OR IGNORE INTO hidden_services (service_name) VALUES (?)", (svc,))
             self._hidden_services_cache = None
             return True
+
+    # -- Default-hide visibility (admin must turn ON) --------------------
+    def get_enabled_services(self) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT service_name FROM enabled_services").fetchall()
+        return {str(r["service_name"]) for r in rows}
+
+    def get_enabled_ranges(self) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT range_code FROM enabled_ranges").fetchall()
+        return {str(r["range_code"]) for r in rows}
+
+    def toggle_enabled_service(self, service_name: str) -> bool:
+        """Toggle admin ON/OFF for a service; return True if now ON."""
+        svc = service_name.strip()
+        with self._connect() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM enabled_services WHERE service_name = ?", (svc,)
+            ).fetchone()
+            if exists:
+                conn.execute("DELETE FROM enabled_services WHERE service_name = ?", (svc,))
+                return False
+            conn.execute("INSERT OR IGNORE INTO enabled_services (service_name) VALUES (?)", (svc,))
+            # Turning ON also clears any old Hide/Show hidden flag.
+            conn.execute("DELETE FROM hidden_services WHERE service_name = ?", (svc,))
+            self._hidden_services_cache = None
+            return True
+
+    def toggle_enabled_range(self, range_code: str) -> bool:
+        """Toggle admin ON/OFF for a country/range; return True if now ON."""
+        code = range_code.strip()
+        with self._connect() as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM enabled_ranges WHERE range_code = ?", (code,)
+            ).fetchone()
+            if exists:
+                conn.execute("DELETE FROM enabled_ranges WHERE range_code = ?", (code,))
+                return False
+            conn.execute("INSERT OR IGNORE INTO enabled_ranges (range_code) VALUES (?)", (code,))
+            conn.execute("DELETE FROM hidden_ranges WHERE range_code = ?", (code,))
+            self._hidden_ranges_cache = None
+            return True
+
+    def set_ranges_enabled(self, range_codes: list[str], enabled: bool) -> int:
+        with self._connect() as conn:
+            for code in range_codes:
+                if enabled:
+                    conn.execute("INSERT OR IGNORE INTO enabled_ranges (range_code) VALUES (?)", (code,))
+                    conn.execute("DELETE FROM hidden_ranges WHERE range_code = ?", (code,))
+                else:
+                    conn.execute("DELETE FROM enabled_ranges WHERE range_code = ?", (code,))
+            self._hidden_ranges_cache = None
+        return len(range_codes)
 
     def log_action(
         self,
@@ -1371,6 +1583,29 @@ class BotDatabase:
                 country = str(it.get("country") or "Unknown").strip()
                 health = str(it.get("health") or it.get("status") or "unknown").strip()
                 svcs = it.get("services") or it.get("platforms") or "All Platforms"
+                # Provider payout rate, if the API sends one (any common field name).
+                provider_rate = 0.0
+                for _k in ("provider_rate", "rate_bdt", "payout_bdt", "earning_bdt",
+                           "price_bdt", "bdt", "rate", "price", "payout", "earning", "amount"):
+                    _v = it.get(_k)
+                    if _v is not None:
+                        try:
+                            provider_rate = float(str(_v).replace("$", "").replace(",", "").strip() or 0)
+                        except ValueError:
+                            provider_rate = 0.0
+                        if provider_rate > 0:
+                            break
+                if provider_rate <= 0:
+                    for _k in ("rate_usd", "payout_usd", "earning_usd", "usd"):
+                        _v = it.get(_k)
+                        if _v is not None:
+                            try:
+                                # RANGE_RATES convention: BDT ~= USD x 100.
+                                provider_rate = round(float(str(_v).replace("$", "").strip() or 0) * 100, 4)
+                            except ValueError:
+                                provider_rate = 0.0
+                            if provider_rate > 0:
+                                break
                 if isinstance(svcs, list):
                     svcs_str = ",".join(str(s).strip() for s in svcs if s)
                 else:
@@ -1378,16 +1613,19 @@ class BotDatabase:
 
                 conn.execute(
                     """
-                    INSERT INTO dynamic_ranges (range_code, country, services, health, is_active, updated_at)
-                    VALUES (?, ?, ?, ?, 1, ?)
+                    INSERT INTO dynamic_ranges (range_code, country, services, health, is_active, updated_at, provider_rate)
+                    VALUES (?, ?, ?, ?, 1, ?, ?)
                     ON CONFLICT(range_code) DO UPDATE SET
                         country = excluded.country,
                         services = excluded.services,
                         health = excluded.health,
                         is_active = 1,
-                        updated_at = excluded.updated_at
+                        updated_at = excluded.updated_at,
+                        provider_rate = CASE WHEN excluded.provider_rate > 0
+                                             THEN excluded.provider_rate
+                                             ELSE dynamic_ranges.provider_rate END
                     """,
-                    (code, country, svcs_str, health, now),
+                    (code, country, svcs_str, health, now, provider_rate),
                 )
 
             if active_codes:
@@ -1410,7 +1648,7 @@ class BotDatabase:
             return list(self._dynamic_ranges_cache[1])
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT range_code, country, services, health, is_active FROM dynamic_ranges"
+                "SELECT range_code, country, services, health, is_active, updated_at, provider_rate FROM dynamic_ranges"
             ).fetchall()
         res = [dict(r) for r in rows]
         self._dynamic_ranges_cache = (now_m, res)
@@ -1432,6 +1670,67 @@ class BotDatabase:
         with self._connect() as conn:
             cur = conn.execute("UPDATE users SET rate_multiplier = ? WHERE user_id = ?", (mult, user_id))
             return cur.rowcount > 0
+
+    @staticmethod
+    def _pin_hash(user_id: int, pin: str) -> str:
+        return hashlib.sha256(f"mkprime:{user_id}:{pin}".encode()).hexdigest()
+
+    def has_withdraw_pin(self, user_id: int) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT withdraw_pin_hash FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+        return bool(row and str(row["withdraw_pin_hash"] or "").strip())
+
+    def set_withdraw_pin(self, user_id: int, pin: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET withdraw_pin_hash = ?, pin_attempts = 0, pin_locked_until = 0 WHERE user_id = ?",
+                (self._pin_hash(user_id, pin), user_id),
+            )
+
+    def reset_withdraw_pin(self, user_id: int) -> bool:
+        """Admin reset: clear PIN + attempts + lock. False if user not found."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,)).fetchone()
+            if not row:
+                return False
+            conn.execute(
+                "UPDATE users SET withdraw_pin_hash = '', pin_attempts = 0, pin_locked_until = 0 WHERE user_id = ?",
+                (user_id,),
+            )
+        return True
+
+    def check_withdraw_pin(self, user_id: int, pin: str) -> tuple[bool, str]:
+        """Returns (ok, reason). 3 wrong tries lock withdraw PIN for 30 min."""
+        now = int(time.time())
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT withdraw_pin_hash, pin_attempts, pin_locked_until FROM users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if not row or not str(row["withdraw_pin_hash"] or "").strip():
+                return True, "no_pin"
+            locked_until = int(row["pin_locked_until"] or 0)
+            if locked_until > now:
+                return False, f"locked:{max(1, (locked_until - now + 59) // 60)}"
+            if self._pin_hash(user_id, pin) == str(row["withdraw_pin_hash"]):
+                conn.execute(
+                    "UPDATE users SET pin_attempts = 0, pin_locked_until = 0 WHERE user_id = ?",
+                    (user_id,),
+                )
+                return True, "ok"
+            attempts = int(row["pin_attempts"] or 0) + 1
+            if attempts >= 3:
+                conn.execute(
+                    "UPDATE users SET pin_attempts = 0, pin_locked_until = ? WHERE user_id = ?",
+                    (now + 30 * 60, user_id),
+                )
+                return False, "locked:30"
+            conn.execute(
+                "UPDATE users SET pin_attempts = ? WHERE user_id = ?", (attempts, user_id)
+            )
+            return False, f"wrong:{3 - attempts}"
 
     def adjust_user_balance(self, user_id: int, mode: str, amount: float) -> float | None:
         """Adjust user balance. mode: 'add', 'set'. Returns new balance or None if user missing."""
@@ -1462,6 +1761,54 @@ class BotDatabase:
                 (start_of_day, user_id, user_id),
             ).fetchone()
         return int(row[0]) if row else 0
+
+    def get_user_code_details(self, user_id: int, limit: int = 10, offset: int = 0) -> dict[str, Any]:
+        """Admin UserID Lookup: service-wise + number-wise counts, recent SMS."""
+        where = """(user_id = ?
+                   OR (user_id IS NULL AND number IN
+                       (SELECT DISTINCT number FROM mk_requests WHERE user_id = ?)))"""
+        with self._connect() as conn:
+            svc_rows = conn.execute(
+                f"""SELECT COALESCE(NULLIF(source, ''), 'Unknown') AS service,
+                           COUNT(*) AS codes, COALESCE(SUM(user_earned_bdt), 0) AS earned
+                    FROM messages WHERE {where}
+                    GROUP BY service ORDER BY codes DESC LIMIT 15""",
+                (user_id, user_id),
+            ).fetchall()
+            num_rows = conn.execute(
+                f"""SELECT number, COUNT(*) AS codes,
+                           GROUP_CONCAT(DISTINCT COALESCE(NULLIF(source, ''), 'Unknown')) AS services,
+                           MAX(created_at) AS last_at
+                    FROM messages WHERE {where}
+                    GROUP BY number ORDER BY codes DESC, last_at DESC LIMIT 15""",
+                (user_id, user_id),
+            ).fetchall()
+            sms_rows = conn.execute(
+                f"""SELECT id, number, source, message, otp, range_name, provider,
+                           user_earned_bdt, created_at
+                    FROM messages WHERE {where}
+                    ORDER BY id DESC LIMIT ? OFFSET ?""",
+                (user_id, user_id, int(limit), int(offset)),
+            ).fetchall()
+            total = conn.execute(
+                f"SELECT COUNT(*) FROM messages WHERE {where}", (user_id, user_id)
+            ).fetchone()[0]
+        return {
+            "services": [dict(r) for r in svc_rows],
+            "numbers": [dict(r) for r in num_rows],
+            "sms": [dict(r) for r in sms_rows],
+            "total": int(total or 0),
+        }
+
+    def get_message_by_id(self, message_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """SELECT id, number, source, message, otp, range_name, provider,
+                          user_id, user_earned_bdt, created_at
+                   FROM messages WHERE id = ?""",
+                (int(message_id),),
+            ).fetchone()
+        return dict(row) if row else None
 
     def get_user_today_work_history(self, user_id: int) -> list[dict[str, Any]]:
         bdt = datetime.timezone(datetime.timedelta(hours=6))
@@ -1647,11 +1994,41 @@ class BotDatabase:
         self._custom_rates_cache = (now_m, res)
         return dict(res)
 
-    def get_effective_user_rate(self, range_code: str, default_half_bdt: float) -> float:
+    def get_effective_user_rate(
+        self, range_code: str, default_half_bdt: float, number: str = ""
+    ) -> float:
+        """Admin-set rate wins: exact range, country name, or country/range
+        prefix (e.g. admin set Nigeria = 1.5 tk, stored as 234, so every
+        234... number/range from any API pays 1.5 tk)."""
         rc = str(range_code or "").strip().upper()
         rates = self.get_custom_user_rates()
         if rc in rates:
             return rates[rc]
+        bare = rc
+        for pfx in ("MS:", "SX:", "VX:", "IV:"):
+            if bare.startswith(pfx):
+                bare = bare[len(pfx):]
+                break
+        if bare in rates:
+            return rates[bare]
+        # Country-name key, e.g. "NIGERIA" inside an IVAS range name.
+        for key, val in rates.items():
+            if key.isalpha() and len(key) >= 3 and key in rc:
+                return val
+        # Longest digit-prefix key matching the number or range.
+        digits = "".join(ch for ch in str(number or "") if ch.isdigit())
+        range_digits = "".join(ch for ch in bare if ch.isdigit())
+        best_len = 0
+        best_val: float | None = None
+        for key, val in rates.items():
+            key_digits = key.rstrip("X")
+            if not key_digits.isdigit() or len(key_digits) < 2:
+                continue
+            if (digits.startswith(key_digits) or range_digits.startswith(key_digits)) and len(key_digits) > best_len:
+                best_len = len(key_digits)
+                best_val = val
+        if best_val is not None:
+            return best_val
         return round(default_half_bdt, 2)
 
     def create_withdraw_request(

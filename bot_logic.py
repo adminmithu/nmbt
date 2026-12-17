@@ -7,6 +7,7 @@ import datetime
 import html
 import logging
 import os
+import random
 import re
 import secrets
 import signal
@@ -19,6 +20,8 @@ import httpx
 from db import BotDatabase
 from mk_catalog import (
     COUNTRY_META,
+    DEFAULT_PROVIDER_RATE_BDT,
+    MK_CATALOG,
     RANGE_RATES,
     SERVICE_CHOICES,
     country_for_range,
@@ -38,9 +41,17 @@ logger = logging.getLogger("mk-telegram-bot")
 
 _RANGE_BTN_PATTERN = re.compile(r"^(.+?)\s*\(\d+\)$")
 _HIDE_BTN_PATTERN = re.compile(r"^[✅🚫]\s+.+?\(([^)]+)\)$")
+# "Get Number", "Get Number 5", "Get Number 15" (max 15), "/number 5"
+_GET_NUMBER_PATTERN = re.compile(
+    r"^(?:𝗚𝗘𝗧\s+𝗡𝗨𝗠𝗕𝗘𝗥|get\s+number|/number)(?:\s+(\d{1,2}))?$",
+    re.IGNORECASE,
+)
 _TRAFFIC_SERVICES = ("Facebook", "Instagram", "Imo", "Discord", "TikTok", "PayPal")
 _PICK_SERVICES = SERVICE_CHOICES
 _WITHDRAW_METHODS = ("bKash", "Nagad", "Rocket", "Binance")
+# The WITHDRAW button appears in the user menu only once the user's balance
+# reaches this amount (admins always see it).
+WITHDRAW_UNLOCK_BALANCE = 205.0
 
 _FAKE_NAME_POOLS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
     (
@@ -138,21 +149,44 @@ def _parse_admin_ids(raw: str) -> set[int]:
     return ids
 
 
-def user_menu_keyboard(is_admin: bool = False) -> dict[str, Any]:
-    rows = [
-        [
-            {"text": "𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "style": "success"},
-            {"text": "𝗟𝗜𝗩𝗘 𝗥𝗔𝗗𝗔𝗥", "style": "primary"},
-        ],
-        [
-            {"text": "𝗠𝗬 𝗣𝗥𝗢𝗙𝗜𝗟𝗘", "style": "primary"},
-            {"text": "𝗙𝗔𝗞𝗘 𝗡𝗔𝗠𝗘", "style": "primary"},
-        ],
-        [
-            {"text": "𝗖𝗨𝗦𝗧𝗢𝗠 𝗡𝗨𝗠𝗕𝗘𝗥", "style": "primary"},
-            {"text": "𝗦𝗨𝗣𝗣𝗢𝗥𝗧", "style": "success"},
-        ],
-    ]
+def user_menu_keyboard(
+    is_admin: bool = False, balance: float | None = None
+) -> dict[str, Any]:
+    """Main user menu. The WITHDRAW button only appears once the user's
+    balance reaches WITHDRAW_UNLOCK_BALANCE (205 tk); admins always see it."""
+    show_withdraw = is_admin or (
+        balance is not None and balance >= WITHDRAW_UNLOCK_BALANCE
+    )
+    # Live Radar lives in the Admin Panel only (Prime, 2026-12-17).
+    if show_withdraw:
+        rows = [
+            [
+                {"text": "𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "style": "success"},
+                {"text": "𝗠𝗬 𝗣𝗥𝗢𝗙𝗜𝗟𝗘", "style": "primary"},
+            ],
+            [
+                {"text": "𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪", "style": "success"},
+                {"text": "𝗖𝗨𝗦𝗧𝗢𝗠 𝗡𝗨𝗠𝗕𝗘𝗥", "style": "primary"},
+            ],
+            [
+                {"text": "𝗙𝗔𝗞𝗘 𝗡𝗔𝗠𝗘", "style": "primary"},
+                {"text": "𝗦𝗨𝗣𝗣𝗢𝗥𝗧", "style": "success"},
+            ],
+        ]
+    else:
+        rows = [
+            [
+                {"text": "𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "style": "success"},
+                {"text": "𝗠𝗬 𝗣𝗥𝗢𝗙𝗜𝗟𝗘", "style": "primary"},
+            ],
+            [
+                {"text": "𝗖𝗨𝗦𝗧𝗢𝗠 𝗡𝗨𝗠𝗕𝗘𝗥", "style": "primary"},
+                {"text": "𝗙𝗔𝗞𝗘 𝗡𝗔𝗠𝗘", "style": "primary"},
+            ],
+            [
+                {"text": "𝗦𝗨𝗣𝗣𝗢𝗥𝗧", "style": "success"},
+            ],
+        ]
     if is_admin:
         rows.append([{"text": "Admin Panel", "style": "danger"}])
     return {
@@ -162,14 +196,17 @@ def user_menu_keyboard(is_admin: bool = False) -> dict[str, Any]:
 
 
 def service_select_keyboard(
-    hidden_services: set[str] | None = None,
+    enabled_services: set[str] | None = None,
     dynamic_rows: list[dict[str, Any]] | None = None,
+    hidden_services: set[str] | None = None,
 ) -> dict[str, Any]:
+    """User service list: default-hide, only admin-ON services show."""
+    enabled = enabled_services or set()
     hidden = hidden_services or set()
     rows: list[list[dict[str, str]]] = []
     row: list[dict[str, str]] = []
     for svc in get_all_services(dynamic_rows):
-        if svc in hidden:
+        if svc not in enabled or svc in hidden:
             continue
         style = "success" if svc == "All Platforms" else "primary"
         row.append({"text": svc, "style": style})
@@ -182,16 +219,46 @@ def service_select_keyboard(
     return {"keyboard": rows, "resize_keyboard": True}
 
 
+def admin_service_select_keyboard(
+    enabled_services: set[str],
+    dynamic_rows: list[dict[str, Any]] | None = None,
+    hidden_services: set[str] | None = None,
+) -> dict[str, Any]:
+    """Admin pick list: every service, ✅ = ON for users, 🚫 = hidden."""
+    hidden = hidden_services or set()
+    rows: list[list[dict[str, str]]] = []
+    row: list[dict[str, str]] = []
+    for svc in get_all_services(dynamic_rows):
+        on = svc in enabled_services and svc not in hidden
+        row.append({
+            "text": f"{'✅' if on else '🚫'} {svc}",
+            "style": "success" if on else "danger",
+        })
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([
+        {"text": "Back to Admin", "style": "primary"},
+        {"text": "Back to Menu", "style": "danger"},
+    ])
+    return {"keyboard": rows, "resize_keyboard": True}
+
+
 def service_countries_keyboard(
     service_name: str,
-    hidden_ranges: set[str] | None = None,
+    enabled_ranges: set[str] | None = None,
     hot_ranges: set[str] | None = None,
     dynamic_rows: list[dict[str, Any]] | None = None,
     include_mk: bool = True,
     include_miahsms: bool = False,
     include_stex: bool = False,
     include_voltx: bool = False,
+    hidden_ranges: set[str] | None = None,
 ) -> dict[str, Any]:
+    """User country list: default-hide, only admin-ON countries show."""
+    enabled = enabled_ranges or set()
     hidden = hidden_ranges or set()
     hot = hot_ranges or set()
     countries = [
@@ -203,7 +270,7 @@ def service_countries_keyboard(
             include_miahsms=include_miahsms,
             include_stex=include_stex,
         )
-        if c.range_code not in hidden
+        if c.range_code in enabled and c.range_code not in hidden
     ]
     countries.sort(key=lambda c: 0 if (c.range_code in hot or c.country.lower() in hot) else 1)
 
@@ -224,30 +291,47 @@ def service_countries_keyboard(
 
 def admin_hide_countries_keyboard(
     service_name: str,
-    hidden_ranges: set[str],
-    service_hidden: bool,
+    enabled_ranges: set[str],
+    service_enabled: bool,
     dynamic_rows: list[dict[str, Any]] | None = None,
+    hidden_ranges: set[str] | None = None,
+    include_mk: bool = True,
+    include_miahsms: bool = True,
+    include_stex: bool = True,
+    include_voltx: bool = True,
+    ivas_ranges: list[str] | None = None,
 ) -> dict[str, Any]:
-    countries = get_countries_for_service(service_name, dynamic_rows=dynamic_rows)
+    """Admin ON/OFF list: ✅ = ON for users, 🚫 = hidden (default)."""
+    hidden = hidden_ranges or set()
+    countries = get_countries_for_service(
+        service_name,
+        dynamic_rows=dynamic_rows,
+        include_mk=include_mk,
+        include_voltx=include_voltx,
+        include_miahsms=include_miahsms,
+        include_stex=include_stex,
+    )
     svc_btn = (
-        {"text": f"Show Service ({service_name})", "style": "success"}
-        if service_hidden
-        else {"text": f"Hide Service ({service_name})", "style": "danger"}
+        {"text": f"OFF Service ({service_name})", "style": "danger"}
+        if service_enabled
+        else {"text": f"ON Service ({service_name})", "style": "success"}
     )
     rows: list[list[dict[str, str]]] = [
         [
-            {"text": f"Hide All ({service_name})", "style": "danger"},
-            {"text": f"Show All ({service_name})", "style": "success"},
+            {"text": f"OFF All ({service_name})", "style": "danger"},
+            {"text": f"ON All ({service_name})", "style": "success"},
         ],
         [svc_btn],
     ]
+    items: list[tuple[str, str]] = [(c.label, c.range_code) for c in countries]
+    for rng in ivas_ranges or []:
+        items.append((f"IVAS {rng}", f"IV:{rng}"))
     row: list[dict[str, str]] = []
-    for c in countries:
-        is_hidden = c.range_code in hidden_ranges
-        icon = "🚫" if is_hidden else "✅"
+    for label, code in items:
+        on = code in enabled_ranges and code not in hidden
         row.append({
-            "text": f"{icon} {c.label} ({c.range_code})",
-            "style": "danger" if is_hidden else "success",
+            "text": f"{'✅' if on else '🚫'} {label} ({code})",
+            "style": "success" if on else "danger",
         })
         if len(row) == 2:
             rows.append(row)
@@ -259,6 +343,9 @@ def admin_hide_countries_keyboard(
         {"text": "Back to Menu", "style": "danger"},
     ])
     return {"keyboard": rows, "resize_keyboard": True}
+
+
+_NUMBER_TIMER_MINUTES = 60
 
 
 def number_card_inline_keyboard(
@@ -289,6 +376,10 @@ def number_card_inline_keyboard(
         row_change.append({"text": "OTP GROUP", "url": otp_group_url, "style": "primary"})
 
     keyboard.append(row_change)
+    if _NUMBER_TIMER_MINUTES > 0:
+        keyboard.append([
+            {"text": f"⏳ Active {_NUMBER_TIMER_MINUTES} min", "callback_data": "noop", "style": "primary"}
+        ])
     keyboard.append([
         {"text": cc_btn_text, "callback_data": "toggle_cc", "style": "primary"},
         {"text": "⬅️ BACK", "callback_data": "back_to_menu", "style": "danger"},
@@ -393,11 +484,13 @@ def admin_panel_keyboard(
             [{"text": "All User IDs", "style": "primary"}, {"text": "User Balance", "style": "success"}],
             [{"text": "Send Message", "style": "success"}, {"text": "Logs", "style": "primary"}],
             [{"text": "Access List", "style": "primary"}, {"text": "Recent SMS", "style": "primary"}],
-            [{"text": "Live Traffic", "style": "primary"}, {"text": "Prime Whoami", "style": "primary"}],
-            [{"text": "Active Orders", "style": "primary"}, {"text": "User Lookup", "style": "primary"}],
+            [{"text": "Live Radar", "style": "primary"}, {"text": "Prime Whoami", "style": "primary"}],
+            [{"text": "Active Orders", "style": "primary"}, {"text": "UserID Lookup", "style": "primary"}],
             [{"text": "Set Limit", "style": "success"}, {"text": "Set Rate", "style": "success"}],
             [{"text": "Global Rate %", "style": "success"}, {"text": "User Rate %", "style": "success"}],
             [{"text": "Min Withdraw", "style": "success"}, {"text": "Withdraw Methods", "style": "primary"}],
+            [{"text": "Lucky Code", "style": "success"}, {"text": "Number Timer", "style": "primary"}],
+            [{"text": "Reset User PIN", "style": "danger"}],
             [{"text": "API Providers", "style": "primary"}, {"text": "Set Notice", "style": "primary"}],
             [{"text": "Broadcast", "style": "success"}, {"text": "Ban / Unban", "style": "danger"}],
             [{"text": "Hide / Show", "style": "primary"}, {"text": "Delete Range", "style": "danger"}],
@@ -450,8 +543,14 @@ class TelegramBotHandler:
         self.bot_username = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
         self.mk_api_key = os.getenv("MK_API_KEY", "").strip()
         self.mk_api_base = self.mk.base_url
+        global _NUMBER_TIMER_MINUTES
+        try:
+            _NUMBER_TIMER_MINUTES = int(float(self.db.get_setting("number_timer_minutes", "60") or 60))
+        except ValueError:
+            _NUMBER_TIMER_MINUTES = 60
         self._user_state: dict[int, str] = {}
         self._user_service: dict[int, str] = {}
+        self._user_number_count: dict[int, int] = {}
         self._last_range: dict[int, str] = {}
         self._admin_hide_service: dict[int, str] = {}
         self._user_cc_removed: dict[int, bool] = {}
@@ -460,8 +559,11 @@ class TelegramBotHandler:
         self._dm_target: dict[int, int] = {}
         self._withdraw_method: dict[int, str] = {}
         self._withdraw_amount: dict[int, float] = {}
+        self._withdraw_account: dict[int, str] = {}
+        self._pin_new: dict[int, str] = {}
         self._flood_tracker: dict[int, list[float]] = {}
         self._traffic_tasks: dict[int, asyncio.Task[None]] = {}
+        self._profile_tasks: dict[int, asyncio.Task[None]] = {}
         self._hot_ranges_cache: dict[str, tuple[float, set[str]]] = {}
         self._group_member_cache: dict[int, float] = {}
         self._mk_reserve_sem = asyncio.Semaphore(25)
@@ -652,6 +754,11 @@ class TelegramBotHandler:
 
     def _stop_traffic_task(self, user_id: int) -> None:
         task = self._traffic_tasks.pop(user_id, None)
+        if task and not task.done():
+            task.cancel()
+
+    def _stop_profile_task(self, user_id: int) -> None:
+        task = self._profile_tasks.pop(user_id, None)
         if task and not task.done():
             task.cancel()
 
@@ -892,14 +999,23 @@ class TelegramBotHandler:
             pass
 
         by_range: dict[str, set[str]] = {}
+        rate_by_range: dict[str, float] = {}
         for svc_obj in services:
             sid = str(svc_obj.get("sid") or "").strip()
             if not sid:
                 continue
+            svc_rate = self._extract_provider_rate(svc_obj)
             for raw_rng in svc_obj.get("ranges") or []:
-                rng = str(raw_rng or "").strip().upper()
+                if isinstance(raw_rng, dict):
+                    rng = str(raw_rng.get("range") or raw_rng.get("range_code") or "").strip().upper()
+                    rng_rate = self._extract_provider_rate(raw_rng) or svc_rate
+                else:
+                    rng = str(raw_rng or "").strip().upper()
+                    rng_rate = svc_rate
                 if rng:
                     by_range.setdefault(rng, set()).add(sid)
+                    if rng_rate > rate_by_range.get(rng, 0):
+                        rate_by_range[rng] = rng_rate
 
         if not by_range:
             return 0, "No live ranges returned"
@@ -914,6 +1030,7 @@ class TelegramBotHandler:
                 "country": f"{country} {badge}",
                 "services": sorted(svcs),
                 "health": "excellent" if rng in hot_ranges else "good",
+                "provider_rate": rate_by_range.get(rng, 0),
             })
 
         self.db.sync_mk_ranges(items, prefix=prefix)
@@ -952,14 +1069,23 @@ class TelegramBotHandler:
             pass
 
         by_range: dict[str, set[str]] = {}
+        rate_by_range: dict[str, float] = {}
         for svc_obj in services:
             sid = str(svc_obj.get("sid") or "").strip()
             if not sid:
                 continue
+            svc_rate = self._extract_provider_rate(svc_obj)
             for raw_rng in svc_obj.get("ranges") or []:
-                rng = str(raw_rng or "").strip().upper()
+                if isinstance(raw_rng, dict):
+                    rng = str(raw_rng.get("range") or raw_rng.get("range_code") or "").strip().upper()
+                    rng_rate = self._extract_provider_rate(raw_rng) or svc_rate
+                else:
+                    rng = str(raw_rng or "").strip().upper()
+                    rng_rate = svc_rate
                 if rng:
                     by_range.setdefault(rng, set()).add(sid)
+                    if rng_rate > rate_by_range.get(rng, 0):
+                        rate_by_range[rng] = rng_rate
 
         if not by_range:
             return 0, "No live ranges returned"
@@ -976,6 +1102,7 @@ class TelegramBotHandler:
                 "country": country,
                 "services": sorted(svcs),
                 "health": "excellent" if rng in hot_ranges else "good",
+                "provider_rate": rate_by_range.get(rng, 0),
             })
 
         self.db.sync_mk_ranges(items, prefix="MS:")
@@ -1033,6 +1160,156 @@ class TelegramBotHandler:
             rows.append([{"text": m, "callback_data": f"withdraw_method:{m}", "style": "primary"}])
         rows.append([{"text": "Cancel", "callback_data": "withdraw_cancel", "style": "danger"}])
         return {"inline_keyboard": rows}
+
+    def _user_menu_keyboard(
+        self, user_id: int, is_admin: bool = False
+    ) -> dict[str, Any]:
+        """User menu for this user, with WITHDRAW shown only at 205+ tk."""
+        return user_menu_keyboard(
+            is_admin=is_admin, balance=self.db.get_user_balance(user_id)
+        )
+
+    # -- Default-hide service/country visibility -------------------------
+    def _service_visible(self, service_name: str) -> bool:
+        return (
+            service_name in self.db.get_enabled_services()
+            and service_name not in self.db.get_hidden_services()
+        )
+
+    def _range_visible(self, range_code: str) -> bool:
+        return (
+            range_code in self.db.get_enabled_ranges()
+            and range_code not in self.db.get_hidden_ranges()
+        )
+
+    def _user_service_keyboard(self, dynamic_rows=None) -> dict[str, Any]:
+        return service_select_keyboard(
+            self.db.get_enabled_services(),
+            dynamic_rows if dynamic_rows is not None else self.db.get_dynamic_ranges(),
+            hidden_services=self.db.get_hidden_services(),
+        )
+
+    def _admin_visibility_keyboard(self, service_name: str) -> dict[str, Any]:
+        ivas_ranges: list[str] = []
+        if self._is_ivas_enabled():
+            ivas_ranges = [
+                str(r["range_name"])
+                for r in self.db.list_all_ranges_stock()
+                if int(r.get("avail") or 0) > 0
+            ]
+        return admin_hide_countries_keyboard(
+            service_name,
+            self.db.get_enabled_ranges(),
+            self._service_visible(service_name),
+            self.db.get_dynamic_ranges(),
+            hidden_ranges=self.db.get_hidden_ranges(),
+            include_mk=True,
+            include_miahsms=True,
+            include_stex=True,
+            include_voltx=True,
+            ivas_ranges=ivas_ranges,
+        )
+
+    def _admin_country_codes(self, service_name: str) -> list[str]:
+        """Every country/range code the admin can ON/OFF for a service."""
+        codes = [
+            c.range_code
+            for c in get_countries_for_service(
+                service_name,
+                dynamic_rows=self.db.get_dynamic_ranges(),
+                include_mk=True,
+                include_voltx=True,
+                include_miahsms=True,
+                include_stex=True,
+            )
+        ]
+        if self._is_ivas_enabled():
+            codes += [
+                f"IV:{r['range_name']}"
+                for r in self.db.list_all_ranges_stock()
+                if int(r.get("avail") or 0) > 0
+            ]
+        return codes
+
+    def _nigeria_range_candidates(self) -> list[str]:
+        """All live Nigeria ranges from every enabled API, newest update first.
+
+        Instagram's Nigeria button always shows; the number comes from
+        whichever API/range is currently updated/available, trying the
+        next range if the first one cannot give a number.
+        """
+        scored: list[tuple[int, int, str]] = []
+        for row in self.db.get_dynamic_ranges():
+            if not row.get("is_active", 1):
+                continue
+            code = str(row.get("range_code") or "").strip()
+            if not code:
+                continue
+            if code.startswith("MS:"):
+                if not self._is_miahsms_enabled():
+                    continue
+                bare = code[3:]
+            elif code.startswith("SX:"):
+                if not self._is_stex_enabled():
+                    continue
+                bare = code[3:]
+            elif code.startswith("VX:"):
+                if not self._is_voltx_enabled():
+                    continue
+                bare = code[3:]
+            else:
+                if not self._is_mk_enabled():
+                    continue
+                bare = code
+            country = str(row.get("country") or "").strip().lower()
+            bare_digits = "".join(ch for ch in bare if ch.isdigit())
+            if country != "nigeria" and not bare_digits.startswith("234"):
+                continue
+            excellent = 1 if "excellent" in str(row.get("health") or "").lower() else 0
+            updated = int(row.get("updated_at") or 0)
+            scored.append((excellent, updated, code))
+        scored.sort(reverse=True)
+        candidates = [code for _, _, code in scored]
+        if self._is_ivas_enabled():
+            for r in self.db.list_all_ranges_stock():
+                rname = str(r["range_name"])
+                if int(r.get("avail") or 0) > 0 and (
+                    "nigeria" in rname.lower() or "234" in rname
+                ):
+                    candidates.append(f"IV:{rname}")
+        # De-duplicate, keep order.
+        seen: set[str] = set()
+        out: list[str] = []
+        for c in candidates:
+            if c not in seen:
+                seen.add(c)
+                out.append(c)
+        return out
+
+    async def notify_withdraw_unlocked(
+        self, user_id: int, added_tk: float
+    ) -> None:
+        """If this code just pushed the user's balance to 205+ tk, tell them
+        and refresh their menu so the WITHDRAW button appears right away.
+        Telegram only updates a reply keyboard when the bot sends a message
+        carrying the new keyboard, so this message is what makes it appear."""
+        if added_tk <= 0 or self._is_admin(user_id):
+            return
+        balance = await asyncio.to_thread(self.db.get_user_balance, user_id)
+        if balance < WITHDRAW_UNLOCK_BALANCE:
+            return
+        if balance - added_tk >= WITHDRAW_UNLOCK_BALANCE:
+            return  # already unlocked before this code
+        bal_str = f"{balance:.2f}" if round(balance, 2) != round(balance, 1) else f"{balance:.1f}"
+        await self.send_message(
+            user_id,
+            (
+                "🎉 <b>Withdraw Unlocked!</b>\n\n"
+                f"💰 Your balance is now <code>{bal_str} ৳</code>.\n"
+                "The <b>𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪</b> button is now available in your menu below 👇"
+            ),
+            reply_markup=self._user_menu_keyboard(user_id),
+        )
 
     def _get_min_withdraw(self) -> float:
         raw = self.db.get_setting("min_withdraw_bdt", "200")
@@ -1260,6 +1537,9 @@ class TelegramBotHandler:
                 "awaiting_set_limit",
                 "awaiting_set_rate",
                 "awaiting_min_withdraw",
+                "awaiting_lucky_code",
+                "awaiting_number_timer",
+                "awaiting_pin_reset",
                 "awaiting_global_rate",
                 "awaiting_user_rate",
                 "awaiting_bot_notice",
@@ -1283,13 +1563,13 @@ class TelegramBotHandler:
                 await self.send_message(
                     chat_id,
                     "📱 <b>Select a Service:</b>",
-                    reply_markup=service_select_keyboard(self.db.get_hidden_services(), self.db.get_dynamic_ranges()),
+                    reply_markup=self._user_service_keyboard(),
                 )
                 return
             await self.send_message(
                 chat_id,
                 "🏠 <b>Main Menu</b>",
-                reply_markup=user_menu_keyboard(is_admin=is_admin),
+                reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
             )
             return
 
@@ -1316,7 +1596,7 @@ class TelegramBotHandler:
             await self.send_message(
                 chat_id,
                 welcome_body,
-                reply_markup=user_menu_keyboard(is_admin=is_admin),
+                reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
             )
             return
 
@@ -1324,7 +1604,7 @@ class TelegramBotHandler:
             await self.send_message(
                 chat_id,
                 f"Your Telegram User ID: <code>{user_id}</code>",
-                reply_markup=user_menu_keyboard(is_admin=is_admin),
+                reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
             )
             return
 
@@ -1337,7 +1617,7 @@ class TelegramBotHandler:
 
         if state == "awaiting_user_numbers":
             self._user_state.pop(user_id, None)
-            await self._process_bulk_add(chat_id, text, reply_markup=user_menu_keyboard(is_admin=is_admin))
+            await self._process_bulk_add(chat_id, text, reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin))
             return
 
         if state == "awaiting_broadcast" and is_admin:
@@ -1363,6 +1643,16 @@ class TelegramBotHandler:
         if state == "awaiting_min_withdraw" and is_admin:
             self._user_state.pop(user_id, None)
             await self._process_min_withdraw(chat_id, text)
+            return
+
+        if state == "awaiting_lucky_code" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_lucky_code(chat_id, text)
+            return
+
+        if state == "awaiting_number_timer" and is_admin:
+            self._user_state.pop(user_id, None)
+            await self._process_number_timer(chat_id, text)
             return
 
         if state == "awaiting_global_rate" and is_admin:
@@ -1461,14 +1751,84 @@ class TelegramBotHandler:
                 await self.send_message(
                     chat_id,
                     "✅ Your message has been sent to Admin. You will receive a reply here soon.",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                 )
             else:
                 await self.send_message(
                     chat_id,
                     "⚠️ Support is currently unavailable.",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                 )
+            return
+
+        if state == "awaiting_pin_new":
+            pin = text.strip()
+            if not (pin.isdigit() and len(pin) == 4):
+                await self.send_message(
+                    chat_id,
+                    "⚠️ PIN hobe <b>4 digit</b> er, jemon <code>1234</code>. Abar dao:",
+                    reply_markup=cancel_keyboard(),
+                )
+                return
+            self._pin_new[user_id] = pin
+            self._user_state[user_id] = "awaiting_pin_confirm"
+            await self.send_message(
+                chat_id,
+                "🔐 Abar eki PIN ta dao confirm korte:",
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if state == "awaiting_pin_confirm":
+            pin = text.strip()
+            if pin != self._pin_new.pop(user_id, ""):
+                self._user_state.pop(user_id, None)
+                await self.send_message(
+                    chat_id,
+                    "❌ PIN mile nai. My Profile theke abar try koro.",
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
+                )
+                return
+            self._user_state.pop(user_id, None)
+            self.db.set_withdraw_pin(user_id, pin)
+            await self.send_message(
+                chat_id,
+                "✅ <b>Withdraw PIN set hoyeche!</b>\nEkhon theke withdraw request e PIN lagbe.",
+                reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
+            )
+            return
+
+        if state == "awaiting_pin_reset" and is_admin:
+            self._user_state.pop(user_id, None)
+            target = text.strip().lstrip("@")
+            if not target.isdigit():
+                await self.send_message(
+                    chat_id,
+                    "⚠️ User ID number pathao, jemon <code>123456789</code>",
+                    reply_markup=self._admin_kb(),
+                )
+                return
+            target_id = int(target)
+            if not self.db.reset_withdraw_pin(target_id):
+                await self.send_message(
+                    chat_id,
+                    f"⚠️ User <code>{target_id}</code> pawa gelo na.",
+                    reply_markup=self._admin_kb(),
+                )
+                return
+            await self.send_message(
+                chat_id,
+                f"✅ User <code>{target_id}</code> er Withdraw PIN reset kore dilam.",
+                reply_markup=self._admin_kb(),
+            )
+            try:
+                await self.send_message(
+                    target_id,
+                    "🔐 <b>Admin tomar Withdraw PIN reset koreche.</b>\n"
+                    "My Profile → Set / Change Withdraw PIN theke notun PIN set koro.",
+                )
+            except Exception:
+                pass
             return
 
         if state == "awaiting_withdraw_amount":
@@ -1514,10 +1874,27 @@ class TelegramBotHandler:
             return
 
         if state == "awaiting_withdraw_number":
+            account = text.strip()
+            if self.db.has_withdraw_pin(user_id):
+                self._withdraw_account[user_id] = account
+                self._user_state[user_id] = "awaiting_withdraw_pin"
+                method = self._withdraw_method.get(user_id, "bKash")
+                amt = self._withdraw_amount.get(user_id, 0.0)
+                amt_str = f"{amt:.2f}" if round(amt, 2) != round(amt, 1) else f"{amt:.1f}"
+                await self.send_message(
+                    chat_id,
+                    (
+                        f"💳 <b>{html.escape(method)} Withdrawal</b>\n"
+                        f"💵 <b>Amount:</b> <code>{amt_str} ৳</code>\n"
+                        f"📱 <b>Account:</b> <code>{html.escape(account)}</code>\n\n"
+                        "🔐 Tomar <b>Withdraw PIN</b> dao:"
+                    ),
+                    reply_markup={"inline_keyboard": [[{"text": "Cancel", "callback_data": "withdraw_cancel", "style": "danger"}]]},
+                )
+                return
             self._user_state.pop(user_id, None)
             method = self._withdraw_method.pop(user_id, "bKash")
             amt = self._withdraw_amount.pop(user_id, 0.0)
-            account = text.strip()
             min_wd = self._get_min_withdraw()
             amt_str = f"{amt:.2f}" if round(amt, 2) != round(amt, 1) else f"{amt:.1f}"
             if self.admin_ids and amt >= min_wd:
@@ -1560,13 +1937,84 @@ class TelegramBotHandler:
                         f"📱 <b>Account:</b> <code>{html.escape(account)}</code>\n"
                         "⏳ <b>Status:</b> Pending Admin Approval"
                     ),
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                 )
             else:
                 await self.send_message(
                     chat_id,
                     "⚠️ Withdraw is currently unavailable.",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
+                )
+            return
+
+        if state == "awaiting_withdraw_pin":
+            ok, reason = self.db.check_withdraw_pin(user_id, text.strip())
+            if not ok:
+                if reason.startswith("locked:"):
+                    mins = reason.split(":", 1)[1]
+                    self._user_state.pop(user_id, None)
+                    self._withdraw_method.pop(user_id, None)
+                    self._withdraw_amount.pop(user_id, None)
+                    self._withdraw_account.pop(user_id, None)
+                    await self.send_message(
+                        chat_id,
+                        f"🔒 Vul PIN er jonno withdraw <b>{mins} min</b> lock. "
+                        "PIN vule gele Admin ke bolo reset korte.",
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
+                    )
+                else:
+                    left = reason.split(":", 1)[1] if ":" in reason else "?"
+                    await self.send_message(
+                        chat_id,
+                        f"❌ Vul PIN. Aro <b>{left}</b> bar try korte parba:",
+                        reply_markup={"inline_keyboard": [[{"text": "Cancel", "callback_data": "withdraw_cancel", "style": "danger"}]]},
+                    )
+                return
+            # PIN ok: fall through to submit with stored details.
+            self._user_state[user_id] = "awaiting_withdraw_number"
+            text = self._withdraw_account.pop(user_id, "")
+            # Temporarily clear PIN requirement by submitting directly below.
+            method = self._withdraw_method.pop(user_id, "bKash")
+            amt = self._withdraw_amount.pop(user_id, 0.0)
+            account = text
+            self._user_state.pop(user_id, None)
+            min_wd = self._get_min_withdraw()
+            amt_str = f"{amt:.2f}" if round(amt, 2) != round(amt, 1) else f"{amt:.1f}"
+            if self.admin_ids and amt >= min_wd:
+                wd_id = self.db.create_withdraw_request(user_id, full_name, username, method, amt, account)
+                uname_str = f"@{html.escape(username)}" if username else "no username"
+                bal = round(self.db.get_user_balance(user_id), 2)
+                bal_str = f"{bal:.2f}" if round(bal, 2) != round(bal, 1) else f"{bal:.1f}"
+                admin_kb = {"inline_keyboard": [[
+                    {"text": "✅ Approve", "callback_data": f"wd_approve:{wd_id}", "style": "success"},
+                    {"text": "❌ Reject", "callback_data": f"wd_reject:{wd_id}", "style": "danger"},
+                ]]}
+                await self._notify_admins(
+                    f"💸 <b>NEW WITHDRAWAL REQUEST #{wd_id}</b>\n\n"
+                    f"👤 <b>Name:</b> {html.escape(full_name)} ({uname_str})\n"
+                    f"🆔 <b>User ID:</b> <code>{user_id}</code>\n"
+                    f"💳 <b>Method:</b> {html.escape(method)}\n"
+                    f"💵 <b>Amount:</b> <code>{amt_str} ৳</code>\n"
+                    f"📱 <b>Account:</b> <code>{html.escape(account)}</code>\n"
+                    f"💰 <b>Current Balance:</b> <code>{bal_str} ৳</code>",
+                    reply_markup=admin_kb,
+                )
+                await self.send_message(
+                    chat_id,
+                    (
+                        "✅ <b>Withdrawal Request Submitted!</b>\n\n"
+                        f"💳 <b>Method:</b> {html.escape(method)}\n"
+                        f"💵 <b>Amount:</b> <code>{amt_str} ৳</code>\n"
+                        f"📱 <b>Account:</b> <code>{html.escape(account)}</code>\n"
+                        "⏳ <b>Status:</b> Pending Admin Approval"
+                    ),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
+                )
+            else:
+                await self.send_message(
+                    chat_id,
+                    "⚠️ Withdraw is currently unavailable.",
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                 )
             return
 
@@ -1576,6 +2024,13 @@ class TelegramBotHandler:
             catalog_match = find_country_by_label(raw_hint)
             range_name = catalog_match.range_code if catalog_match else raw_hint
             self._user_state.pop(user_id, None)
+            if not is_admin and not self._range_visible(range_name):
+                await self.send_message(
+                    chat_id,
+                    "⚠️ That country/range is not available right now.",
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
+                )
+                return
             await self._assign_and_reply(chat_id, user_id, range_name=range_name)
             return
 
@@ -1584,11 +2039,12 @@ class TelegramBotHandler:
                 "𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "Get Number", "/number",
                 "𝗟𝗜𝗩𝗘 𝗥𝗔𝗗𝗔𝗥", "Live Traffic", "/traffic",
                 "𝗠𝗬 𝗣𝗥𝗢𝗙𝗜𝗟𝗘", "My Profile", "/profile",
+                "𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪", "Withdraw", "/withdraw",
                 "𝗙𝗔𝗞𝗘 𝗡𝗔𝗠𝗘", "Fake Name", "/fakename",
                 "𝗖𝗨𝗦𝗧𝗢𝗠 𝗡𝗨𝗠𝗕𝗘𝗥", "Custom Number", "/custom_number", "/search",
                 "𝗦𝗨𝗣𝗣𝗢𝗥𝗧", "Support", "/support",
                 "Admin Panel",
-            ):
+            ) or _GET_NUMBER_PATTERN.match(text):
                 self._user_state.pop(user_id, None)
             else:
                 raw_clean = text.strip().lstrip("+").upper()
@@ -1612,12 +2068,12 @@ class TelegramBotHandler:
                         },
                     )
                     return
-                candidates = self._find_custom_range_candidates(raw_q)
+                candidates = self._find_custom_range_candidates(raw_q, allow_all=is_admin)
                 if not candidates:
                     await self.send_message(
                         chat_id,
-                        "⚠️ No active API providers are enabled right now.",
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        "⚠️ That range is not available right now.",
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     )
                     self._user_state.pop(user_id, None)
                     return
@@ -1644,75 +2100,68 @@ class TelegramBotHandler:
 
         if state == "admin_hide_pick_service" and is_admin:
             dyn_rows = self.db.get_dynamic_ranges()
-            if text in get_all_services(dyn_rows):
-                self._admin_hide_service[user_id] = text
+            picked = text[2:].strip() if text[:1] in ("✅", "🚫") else text
+            if picked in get_all_services(dyn_rows):
+                self._admin_hide_service[user_id] = picked
                 self._user_state[user_id] = "admin_hide_toggle_country"
-                hidden_ranges = self.db.get_hidden_ranges()
-                svc_hidden = text in self.db.get_hidden_services()
-                dyn_rows = self.db.get_dynamic_ranges()
+                svc_on = self._service_visible(picked)
                 await self.send_message(
                     chat_id,
                     (
-                        f"👁 <b>Manage Visibility — {html.escape(text)}</b>\n\n"
-                        "✅ = Visible | 🚫 = Hidden\n"
-                        "Tap any country to hide/show in real time:"
+                        f"👁 <b>Service & Country ON/OFF — {html.escape(picked)}</b>\n\n"
+                        f"Service is now <b>{'ON ✅' if svc_on else 'OFF 🚫 (hidden)'}</b>\n"
+                        "✅ = ON, users can see it | 🚫 = OFF, hidden\n"
+                        "First turn the service ON, then turn ON the countries:"
                     ),
-                    reply_markup=admin_hide_countries_keyboard(text, hidden_ranges, svc_hidden, dyn_rows),
+                    reply_markup=self._admin_visibility_keyboard(picked),
                 )
                 return
 
         if state == "admin_hide_toggle_country" and is_admin:
             svc = self._admin_hide_service.get(user_id) or "Facebook"
-            dyn_rows = self.db.get_dynamic_ranges()
-            if text == f"Hide All ({svc})":
-                codes = [c.range_code for c in get_countries_for_service(svc, dynamic_rows=dyn_rows)]
-                self.db.set_ranges_hidden(codes, True)
+            if text in (f"OFF All ({svc})", f"Hide All ({svc})"):
+                codes = self._admin_country_codes(svc)
+                self.db.set_ranges_enabled(codes, False)
                 await self.send_message(
                     chat_id,
-                    f"🚫 Hidden all <b>{len(codes)}</b> countries for <b>{html.escape(svc)}</b>.",
-                    reply_markup=admin_hide_countries_keyboard(
-                        svc, self.db.get_hidden_ranges(), svc in self.db.get_hidden_services(), dyn_rows
-                    ),
+                    f"🚫 All <b>{len(codes)}</b> countries for <b>{html.escape(svc)}</b> are now OFF (hidden).",
+                    reply_markup=self._admin_visibility_keyboard(svc),
                 )
                 return
-            if text == f"Show All ({svc})":
-                codes = [c.range_code for c in get_countries_for_service(svc, dynamic_rows=dyn_rows)]
-                self.db.set_ranges_hidden(codes, False)
+            if text in (f"ON All ({svc})", f"Show All ({svc})"):
+                codes = self._admin_country_codes(svc)
+                self.db.set_ranges_enabled(codes, True)
                 await self.send_message(
                     chat_id,
-                    f"✅ Shown all <b>{len(codes)}</b> countries for <b>{html.escape(svc)}</b>.",
-                    reply_markup=admin_hide_countries_keyboard(
-                        svc, self.db.get_hidden_ranges(), svc in self.db.get_hidden_services(), dyn_rows
-                    ),
+                    f"✅ All <b>{len(codes)}</b> countries for <b>{html.escape(svc)}</b> are now ON.",
+                    reply_markup=self._admin_visibility_keyboard(svc),
                 )
                 return
-            if text in (f"Hide Service ({svc})", f"Show Service ({svc})"):
-                now_hidden = self.db.toggle_hidden_service(svc)
-                status = "HIDDEN 🚫" if now_hidden else "VISIBLE ✅"
+            if text in (
+                f"ON Service ({svc})", f"OFF Service ({svc})",
+                f"Hide Service ({svc})", f"Show Service ({svc})",
+            ):
+                now_on = self.db.toggle_enabled_service(svc)
+                status = "ON ✅" if now_on else "OFF 🚫 (hidden)"
                 await self.send_message(
                     chat_id,
                     f"Service <b>{html.escape(svc)}</b> is now <b>{status}</b>.",
-                    reply_markup=admin_hide_countries_keyboard(
-                        svc, self.db.get_hidden_ranges(), now_hidden, dyn_rows
-                    ),
+                    reply_markup=self._admin_visibility_keyboard(svc),
                 )
                 return
             m = _HIDE_BTN_PATTERN.match(text)
             if m:
                 code = m.group(1).strip()
-                now_hidden = self.db.toggle_hidden_range(code)
-                status = "HIDDEN 🚫" if now_hidden else "VISIBLE ✅"
+                now_on = self.db.toggle_enabled_range(code)
+                status = "ON ✅" if now_on else "OFF 🚫 (hidden)"
                 await self.send_message(
                     chat_id,
-                    f"Range <code>{html.escape(code)}</code> is now <b>{status}</b>.",
-                    reply_markup=admin_hide_countries_keyboard(
-                        svc, self.db.get_hidden_ranges(), svc in self.db.get_hidden_services(), dyn_rows
-                    ),
+                    f"Country/range <code>{html.escape(code)}</code> is now <b>{status}</b>.",
+                    reply_markup=self._admin_visibility_keyboard(svc),
                 )
                 return
 
         if state == "choosing_service":
-            hidden_services = self.db.get_hidden_services()
             dyn_rows = self.db.get_dynamic_ranges()
             sync_tasks: list[Any] = []
             if self._is_miahsms_enabled() and not any(str(r["range_code"]).startswith("MS:") for r in dyn_rows):
@@ -1728,7 +2177,8 @@ class TelegramBotHandler:
             inc_ms = self._is_miahsms_enabled()
             inc_sx = self._is_stex_enabled()
             inc_vx = self._is_voltx_enabled()
-            if text in get_all_services(dyn_rows) and text not in hidden_services:
+            if text in get_all_services(dyn_rows) and self._service_visible(text):
+                enabled_ranges = self.db.get_enabled_ranges()
                 hidden_ranges = self.db.get_hidden_ranges()
                 visible = [
                     c for c in get_countries_for_service(
@@ -1739,67 +2189,65 @@ class TelegramBotHandler:
                         include_miahsms=inc_ms,
                         include_stex=inc_sx,
                     )
-                    if c.range_code not in hidden_ranges
+                    if c.range_code in enabled_ranges and c.range_code not in hidden_ranges
                 ]
-                if not visible and self._is_ivas_enabled():
-                    stock = [r for r in self.db.list_all_ranges_stock() if int(r.get("avail") or 0) > 0]
-                    if not stock:
+                ivas_stock: list[dict[str, Any]] = []
+                if self._is_ivas_enabled():
+                    ivas_stock = [
+                        r for r in self.db.list_all_ranges_stock()
+                        if int(r.get("avail") or 0) > 0
+                        and self._range_visible(f"IV:{r['range_name']}")
+                    ]
+                    if not visible and not ivas_stock:
                         await self.sync_ivas_numbers()
-                        stock = [r for r in self.db.list_all_ranges_stock() if int(r.get("avail") or 0) > 0]
-                    if stock:
-                        self._user_service[user_id] = text
-                        self._user_state[user_id] = "choosing_service_country"
-                        rows: list[list[dict[str, str]]] = []
-                        row: list[dict[str, str]] = []
-                        for s in stock:
-                            rname = str(s["range_name"])
-                            avail = int(s["avail"])
-                            row.append({"text": f"{rname} ({avail})", "style": "primary"})
-                            if len(row) == 2:
-                                rows.append(row)
-                                row = []
-                        if row:
-                            rows.append(row)
-                        rows.append([{"text": "Back to Menu", "style": "danger"}])
-                        await self.send_message(
-                            chat_id,
-                            f"🌍 <b>{html.escape(text)} — Select a Country:</b>",
-                            reply_markup={"keyboard": rows, "resize_keyboard": True},
-                        )
-                        return
-                if not visible:
+                        ivas_stock = [
+                            r for r in self.db.list_all_ranges_stock()
+                            if int(r.get("avail") or 0) > 0
+                            and self._range_visible(f"IV:{r['range_name']}")
+                        ]
+                if not visible and not ivas_stock and text != "Instagram":
                     await self.send_message(
                         chat_id,
                         f"⚠️ No countries are currently available for <b>{html.escape(text)}</b>.",
-                        reply_markup=service_select_keyboard(hidden_services, dyn_rows),
+                        reply_markup=self._user_service_keyboard(dyn_rows),
                     )
                     return
                 self._user_service[user_id] = text
                 self._user_state[user_id] = "choosing_service_country"
                 hot_ranges = await self._get_hot_ranges(text)
                 kb = service_countries_keyboard(
-                    text, hidden_ranges, hot_ranges, dyn_rows,
+                    text, enabled_ranges, hot_ranges, dyn_rows,
                     include_mk=inc_mk,
                     include_miahsms=inc_ms,
                     include_stex=inc_sx,
                     include_voltx=inc_vx,
+                    hidden_ranges=hidden_ranges,
                 )
-                if self._is_ivas_enabled():
-                    ivas_stock = [r for r in self.db.list_all_ranges_stock() if int(r.get("avail") or 0) > 0]
-                    if ivas_stock:
-                        kb_rows = kb["keyboard"][:-1]
-                        iv_row: list[dict[str, str]] = []
-                        for s in ivas_stock:
-                            rname = str(s["range_name"])
-                            avail = int(s["avail"])
-                            iv_row.append({"text": f"{rname} ({avail})", "style": "primary"})
-                            if len(iv_row) == 2:
-                                kb_rows.append(iv_row)
-                                iv_row = []
-                        if iv_row:
+                if text == "Instagram":
+                    # Nigeria always shows in Instagram, whatever API/range
+                    # is currently updated gives the number.
+                    kb_rows = [
+                        [b for b in row if "Nigeria" not in b["text"]]
+                        for row in kb["keyboard"][:-1]
+                    ]
+                    kb_rows = [row for row in kb_rows if row]
+                    kb_rows.insert(0, [{"text": "🇳🇬 Nigeria", "style": "success"}])
+                    kb_rows.append([{"text": "Back to Menu", "style": "danger"}])
+                    kb["keyboard"] = kb_rows
+                if ivas_stock:
+                    kb_rows = kb["keyboard"][:-1]
+                    iv_row: list[dict[str, str]] = []
+                    for s in ivas_stock:
+                        rname = str(s["range_name"])
+                        avail = int(s["avail"])
+                        iv_row.append({"text": f"{rname} ({avail})", "style": "primary"})
+                        if len(iv_row) == 2:
                             kb_rows.append(iv_row)
-                        kb_rows.append([{"text": "Back to Menu", "style": "danger"}])
-                        kb["keyboard"] = kb_rows
+                            iv_row = []
+                    if iv_row:
+                        kb_rows.append(iv_row)
+                    kb_rows.append([{"text": "Back to Menu", "style": "danger"}])
+                    kb["keyboard"] = kb_rows
                 await self.send_message(
                     chat_id,
                     (
@@ -1809,42 +2257,105 @@ class TelegramBotHandler:
                     reply_markup=kb,
                 )
                 return
+            if text not in (
+                "𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "Get Number", "/number",
+                "𝗟𝗜𝗩𝗘 𝗥𝗔𝗗𝗔𝗥", "Live Traffic", "/traffic",
+                "𝗠𝗬 𝗣𝗥𝗢𝗙𝗜𝗟𝗘", "My Profile", "/profile",
+                "𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪", "Withdraw", "/withdraw",
+                "𝗙𝗔𝗞𝗘 𝗡𝗔𝗠𝗘", "Fake Name", "/fakename",
+                "𝗖𝗨𝗦𝗧𝗢𝗠 𝗡𝗨𝗠𝗕𝗘𝗥", "Custom Number", "/custom_number", "/search",
+                "𝗦𝗨𝗣𝗣𝗢𝗥𝗧", "Support", "/support",
+                "Admin Panel", "Back to Menu",
+            ) and not text.startswith("/start") and not _GET_NUMBER_PATTERN.match(text):
+                await self.send_message(
+                    chat_id,
+                    "⚠️ That service is not available right now. Please choose from the buttons below:",
+                    reply_markup=self._user_service_keyboard(dyn_rows),
+                )
+                return
 
         if state == "choosing_service_country":
             svc = self._user_service.get(user_id) or "All Platforms"
-            hidden_ranges = self.db.get_hidden_ranges()
             dyn_rows = self.db.get_dynamic_ranges()
-            country_item = find_country_by_label(text, dynamic_rows=dyn_rows, service_name=svc)
-            if country_item and country_item.range_code not in hidden_ranges:
+            req_count = self._user_number_count.get(user_id)
+            if svc == "Instagram" and "Nigeria" in text and self._service_visible(svc):
+                candidates = self._nigeria_range_candidates()
+                if not candidates:
+                    # Refresh provider ranges once, then check again.
+                    syncs = []
+                    if self._is_miahsms_enabled():
+                        syncs.append(self.sync_miahsms_ranges())
+                    if self._is_stex_enabled():
+                        syncs.append(self.sync_stex_ranges())
+                    if self._is_voltx_enabled():
+                        syncs.append(self.sync_voltx_ranges())
+                    if self._is_ivas_enabled():
+                        syncs.append(self.sync_ivas_numbers())
+                    if syncs:
+                        await asyncio.gather(*syncs, return_exceptions=True)
+                        candidates = self._nigeria_range_candidates()
+                if not candidates:
+                    await self.send_message(
+                        chat_id,
+                        "⚠️ No Nigeria range is available right now. Please try again later.",
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
+                    )
+                    self._user_state.pop(user_id, None)
+                    return
                 self._user_state.pop(user_id, None)
+                self._user_number_count.pop(user_id, None)
+                await self._assign_and_reply(
+                    chat_id,
+                    user_id,
+                    range_name=candidates[0],
+                    service_name=svc,
+                    changed=True,
+                    requested_count=req_count,
+                    fallback_ranges=candidates[1:],
+                )
+                return
+            country_item = find_country_by_label(text, dynamic_rows=dyn_rows, service_name=svc)
+            if (
+                country_item
+                and self._service_visible(svc)
+                and self._range_visible(country_item.range_code)
+            ):
+                self._user_state.pop(user_id, None)
+                self._user_number_count.pop(user_id, None)
                 await self._assign_and_reply(
                     chat_id,
                     user_id,
                     range_name=country_item.range_code,
                     service_name=svc,
                     changed=True,
+                    requested_count=req_count,
                 )
                 return
             m_pool = _RANGE_BTN_PATTERN.match(text)
             if m_pool and self._is_ivas_enabled():
-                self._user_state.pop(user_id, None)
-                await self._assign_and_reply(
-                    chat_id,
-                    user_id,
-                    range_name=f"IV:{m_pool.group(1).replace('🔸', '').strip()}",
-                    service_name=svc,
-                    changed=True,
-                )
-                return
+                iv_range = m_pool.group(1).replace("🔸", "").strip()
+                if self._service_visible(svc) and self._range_visible(f"IV:{iv_range}"):
+                    self._user_state.pop(user_id, None)
+                    self._user_number_count.pop(user_id, None)
+                    await self._assign_and_reply(
+                        chat_id,
+                        user_id,
+                        range_name=f"IV:{iv_range}",
+                        service_name=svc,
+                        changed=True,
+                        requested_count=req_count,
+                    )
+                    return
             await self.send_message(
                 chat_id,
                 "⚠️ That country is unavailable or hidden. Please choose from the buttons below:",
                 reply_markup=service_countries_keyboard(
-                    svc, hidden_ranges, dynamic_rows=dyn_rows,
+                    svc, self.db.get_enabled_ranges(), dynamic_rows=dyn_rows,
                     include_mk=self._is_mk_enabled(),
                     include_miahsms=self._is_miahsms_enabled(),
                     include_stex=self._is_stex_enabled(),
                     include_voltx=self._is_voltx_enabled(),
+                    hidden_ranges=self.db.get_hidden_ranges(),
                 ),
             )
             return
@@ -1858,8 +2369,8 @@ class TelegramBotHandler:
                 return
 
         # User Menu actions
-        if text in ("𝗚𝗘𝗧 𝗡𝗨𝗠𝗕𝗘𝗥", "Get Number", "/number"):
-            hidden_services = self.db.get_hidden_services()
+        _gn_match = _GET_NUMBER_PATTERN.match(text)
+        if _gn_match:
             dyn_rows = self.db.get_dynamic_ranges()
             sync_tasks_gn: list[Any] = []
             if self._is_miahsms_enabled() and not any(str(r["range_code"]).startswith("MS:") for r in dyn_rows):
@@ -1871,15 +2382,31 @@ class TelegramBotHandler:
             if sync_tasks_gn:
                 await asyncio.gather(*sync_tasks_gn, return_exceptions=True)
                 dyn_rows = self.db.get_dynamic_ranges()
+            # Normal GET NUMBER button = as before. Typing "Get Number 5"
+            # or "Get Number 15" gives that many numbers (max 15) after
+            # the usual service -> country selection.
+            if _gn_match.group(1):
+                self._user_number_count[user_id] = max(1, min(15, int(_gn_match.group(1))))
+            else:
+                self._user_number_count.pop(user_id, None)
             self._user_state[user_id] = "choosing_service"
             notice = self._get_bot_notice()
-            svc_prompt = "📱 <b>Select a Service:</b>\nChoose which service you want to receive OTP for:"
+            visible_services = [
+                svc for svc in get_all_services(dyn_rows) if self._service_visible(svc)
+            ]
+            if visible_services:
+                svc_prompt = "📱 <b>Select a Service:</b>\nChoose which service you want to receive OTP for:"
+                req = self._user_number_count.get(user_id)
+                if req:
+                    svc_prompt = f"🔢 You will get <b>{req}</b> number(s).\n\n" + svc_prompt
+            else:
+                svc_prompt = "⚠️ <b>No service is available right now.</b>\nPlease try again later."
             if notice:
                 svc_prompt = f"📢 <b>Notice:</b> {html.escape(notice)}\n\n" + svc_prompt
             await self.send_message(
                 chat_id,
                 svc_prompt,
-                reply_markup=service_select_keyboard(hidden_services, dyn_rows),
+                reply_markup=self._user_service_keyboard(dyn_rows),
             )
             return
 
@@ -1888,7 +2415,14 @@ class TelegramBotHandler:
             await self._send_ranges_keyboard(chat_id, user_id, is_admin=is_admin)
             return
 
-        if text in ("𝗟𝗜𝗩𝗘 𝗥𝗔𝗗𝗔𝗥", "Live Traffic", "/traffic"):
+        if text in ("𝗟𝗜𝗩𝗘 𝗥𝗔𝗗𝗔𝗥", "Live Radar", "Live Traffic", "/traffic"):
+            if not is_admin:
+                await self.send_message(
+                    chat_id,
+                    "⚠️ Live Radar is available for Admin only.",
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
+                )
+                return
             await self._send_live_traffic(chat_id, user_id)
             return
 
@@ -1951,6 +2485,18 @@ class TelegramBotHandler:
         if text in ("𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪", "Withdraw", "/withdraw"):
             bal = round(self.db.get_user_balance(user_id), 2)
             bal_str = f"{bal:.2f}" if round(bal, 2) != round(bal, 1) else f"{bal:.1f}"
+            if not is_admin and bal < WITHDRAW_UNLOCK_BALANCE:
+                await self.send_message(
+                    chat_id,
+                    (
+                        "🔒 <b>Withdraw Locked</b>\n\n"
+                        f"💰 Your balance: <code>{bal_str} ৳</code>\n"
+                        f"Withdraw will unlock automatically at <code>{WITHDRAW_UNLOCK_BALANCE:g} ৳</code>. "
+                        "Keep bringing codes!"
+                    ),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
+                )
+                return
             min_wd = self._get_min_withdraw()
             total_otp = self.db.get_user_total_otp_count(user_id)
             enabled = self._get_enabled_withdraw_methods()
@@ -2004,7 +2550,7 @@ class TelegramBotHandler:
                 if released
                 else "ℹ️ You don't have an active number right now."
             )
-            await self.send_message(chat_id, msg, reply_markup=user_menu_keyboard(is_admin=is_admin))
+            await self.send_message(chat_id, msg, reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin))
             return
 
         # Admin Panel actions
@@ -2014,7 +2560,7 @@ class TelegramBotHandler:
                 await self.send_message(
                     chat_id,
                     "⛔ Admin only.",
-                    reply_markup=user_menu_keyboard(is_admin=False),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=False),
                 )
                 return
             await self.send_message(
@@ -2223,6 +2769,53 @@ class TelegramBotHandler:
             )
             return
 
+        if text == "Lucky Code" and is_admin:
+            self._user_state[user_id] = "awaiting_lucky_code"
+            on = self.db.get_setting("lucky_enabled", "off") == "on"
+            chance = self.db.get_setting("lucky_chance_pct", "5")
+            bonus = self.db.get_setting("lucky_bonus_tk", "2")
+            await self.send_message(
+                chat_id,
+                (
+                    "🍀 <b>Lucky Code (Admin Control)</b>\n"
+                    f"Status: <b>{'ON' if on else 'OFF'}</b> | Chance: <b>{chance}%</b> | Bonus: <b>{bonus} tk</b>\n\n"
+                    "Set korte pathao: <code>CHANCE BONUS</code>\n"
+                    "Example: <code>5 2</code> = 5% code e extra 2 tk\n"
+                    "Bondho korte: <code>off</code>"
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text == "Number Timer" and is_admin:
+            self._user_state[user_id] = "awaiting_number_timer"
+            cur = self.db.get_setting("number_timer_minutes", "60")
+            await self.send_message(
+                chat_id,
+                (
+                    "⏳ <b>Number Timer (Admin Control)</b>\n"
+                    f"Current: <b>{cur} min</b>\n\n"
+                    "Number neyar por code na ashle kotokkhon active thakbe?\n"
+                    "Minute pathao, jemon <code>30</code> ba <code>60</code>. "
+                    "Timer bondho korte <code>0</code>."
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
+        if text == "Reset User PIN" and is_admin:
+            self._user_state[user_id] = "awaiting_pin_reset"
+            await self.send_message(
+                chat_id,
+                (
+                    "🔐 <b>Reset User Withdraw PIN</b>\n\n"
+                    "Je user PIN vule geche, tar <b>User ID</b> pathao, jemon <code>123456789</code>\n"
+                    "Reset hole user ke message jabe notun PIN set korte."
+                ),
+                reply_markup=cancel_keyboard(),
+            )
+            return
+
         if text == "Withdraw Methods" and is_admin:
             await self.send_message(
                 chat_id,
@@ -2246,8 +2839,16 @@ class TelegramBotHandler:
             self._user_state[user_id] = "admin_hide_pick_service"
             await self.send_message(
                 chat_id,
-                "👁 <b>Hide / Show Countries & Services</b>\nSelect a service to manage:",
-                reply_markup=service_select_keyboard(None, self.db.get_dynamic_ranges()),
+                (
+                    "👁 <b>Service & Country ON/OFF</b>\n"
+                    "Everything is hidden by default. Users see only what you turn ON.\n"
+                    "✅ = ON | 🚫 = OFF (hidden)\nSelect a service to manage:"
+                ),
+                reply_markup=admin_service_select_keyboard(
+                    self.db.get_enabled_services(),
+                    self.db.get_dynamic_ranges(),
+                    hidden_services=self.db.get_hidden_services(),
+                ),
             )
             return
 
@@ -2292,11 +2893,16 @@ class TelegramBotHandler:
             await self._handle_top_users(chat_id)
             return
 
-        if text == "User Lookup" and is_admin:
+        if text in ("UserID Lookup", "User Lookup") and is_admin:
             self._user_state[user_id] = "awaiting_user_lookup"
             await self.send_message(
                 chat_id,
-                "🔍 <b>User Lookup</b>\n\nSend <code>User_ID</code> or <code>@username</code>:",
+                (
+                    "🔍 <b>UserID Lookup</b>\n\n"
+                    "User er <code>User_ID</code> ba <code>@username</code> pathao:\n"
+                    "Dekhte parba kiser code eneche, 1 number e koyta, "
+                    "last 10 SMS + full SMS."
+                ),
                 reply_markup=cancel_keyboard(),
             )
             return
@@ -2400,7 +3006,7 @@ class TelegramBotHandler:
             await self.send_message(
                 chat_id,
                 "✅ Your message has been sent to Support. You will receive a reply here soon.",
-                reply_markup=user_menu_keyboard(is_admin=False),
+                reply_markup=self._user_menu_keyboard(user_id, is_admin=False),
             )
 
     async def _handle_callback(self, cb: dict[str, Any]) -> None:
@@ -2423,7 +3029,7 @@ class TelegramBotHandler:
                 await self.send_message(
                     chat_id,
                     "✅ <b>Verified!</b> Welcome — choose an option below:",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                 )
             else:
                 await self.answer_callback(cb_id, "❌ Please join the OTP Group first!", show_alert=True)
@@ -2446,6 +3052,71 @@ class TelegramBotHandler:
 
         if data == "noop":
             await self.answer_callback(cb_id)
+            return
+
+        if data.startswith("lookup_sms:") and self._is_admin(user_id):
+            await self.answer_callback(cb_id)
+            try:
+                msg_id = int(data.split(":", 1)[1])
+            except ValueError:
+                return
+            m = self.db.get_message_by_id(msg_id)
+            if not m:
+                await self.send_message(chat_id, "⚠️ SMS pawa gelo na.")
+                return
+            bdt = datetime.timezone(datetime.timedelta(hours=6))
+            when = datetime.datetime.fromtimestamp(
+                int(m.get("created_at") or 0), tz=bdt
+            ).strftime("%d %b %Y %I:%M %p")
+            await self.send_message(
+                chat_id,
+                (
+                    "📩 <b>Full SMS</b>\n\n"
+                    f"🧩 <b>Service:</b> {html.escape(str(m.get('source') or 'Unknown'))}\n"
+                    f"📱 <b>Number:</b> <code>+{html.escape(str(m.get('number') or ''))}</code>\n"
+                    f"🔑 <b>Code:</b> <code>{html.escape(str(m.get('otp') or '-'))}</code>\n"
+                    f"🆔 <b>User ID:</b> <code>{m.get('user_id') or '-'}</code> | "
+                    f"💰 +{float(m.get('user_earned_bdt') or 0):g} ৳\n"
+                    f"🕒 {when}\n\n"
+                    f"<blockquote>{html.escape(str(m.get('message') or ''))}</blockquote>"
+                ),
+            )
+            return
+
+        if data.startswith("lookup_more:") and self._is_admin(user_id):
+            await self.answer_callback(cb_id)
+            parts = data.split(":")
+            if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
+                return
+            target_uid, offset = int(parts[1]), int(parts[2])
+            details = self.db.get_user_code_details(target_uid, limit=10, offset=offset)
+            sms_list = details["sms"]
+            if not sms_list:
+                await self.send_message(chat_id, "📩 Aro SMS nai.")
+                return
+            lines = [f"📩 <b>SMS {offset + 1}–{offset + len(sms_list)}</b> (mot {details['total']}):"]
+            lines.extend(self._lookup_sms_lines(sms_list, start=offset + 1))
+            lines.append("\nFull SMS dekhte niche button chap dao 👇")
+            await self.send_message(
+                chat_id, "\n".join(lines),
+                reply_markup=self._lookup_sms_markup(target_uid, sms_list, offset, details["total"]),
+            )
+            return
+
+        if data == "set_withdraw_pin":
+            await self.answer_callback(cb_id)
+            self._stop_profile_task(user_id)
+            self._user_state[user_id] = "awaiting_pin_new"
+            await self.send_message(
+                chat_id,
+                (
+                    "🔐 <b>Set Withdraw PIN</b>\n\n"
+                    "4 digit er PIN dao, jemon <code>1234</code>\n"
+                    "PIN ta mone rekho — withdraw er somoy lagbe. "
+                    "Vule gele Admin reset kore dite parbe."
+                ),
+                reply_markup=cancel_keyboard(),
+            )
             return
 
         if data == "work_history":
@@ -2605,6 +3276,10 @@ class TelegramBotHandler:
                 )
             return
 
+        if data.startswith("radar_") and not self._is_admin(user_id):
+            await self.answer_callback(cb_id, "⚠️ Live Radar is for Admin only.", show_alert=True)
+            return
+
         if data in ("radar_main", "radar_refresh"):
             text, markup = self._render_radar_main()
             await self.answer_callback(cb_id, "🔄 Refreshed!" if data == "radar_refresh" else "")
@@ -2650,16 +3325,46 @@ class TelegramBotHandler:
             if not rng_code:
                 return
             pref_map = {"voltx": "VX:", "stex": "SX:", "miahsms": "MS:"}
-            cands = self._find_custom_range_candidates(rng_code)
+            panel_on = {
+                "voltx": self._is_voltx_enabled,
+                "stex": self._is_stex_enabled,
+                "miahsms": self._is_miahsms_enabled,
+                "mk": self._is_mk_enabled,
+            }
+            if prov in panel_on and not panel_on[prov]():
+                await self.send_message(
+                    chat_id,
+                    "⚠️ This panel is turned <b>OFF</b> right now. Try another range from Live Radar.",
+                )
+                return
+            cands = self._find_custom_range_candidates(rng_code, allow_all=self._is_admin(user_id))
+
+            def _cand_panel(c: str) -> str:
+                for k, pfx in pref_map.items():
+                    if c.startswith(pfx):
+                        return k
+                return "mk"
+
             if prov in pref_map:
+                # Panel-locked: only this same panel's ranges, never another panel
                 target_rng = f"{pref_map[prov]}{rng_code}"
-                fallbacks = [c for c in cands if c != target_rng]
+                fallbacks = [c for c in cands if c != target_rng and _cand_panel(c) == prov]
             elif prov == "mk":
                 target_rng = rng_code
-                fallbacks = [c for c in cands if c != target_rng]
+                fallbacks = [c for c in cands if c != target_rng and _cand_panel(c) == "mk"]
             else:
                 target_rng = cands[0] if cands else rng_code
                 fallbacks = cands[1:] if len(cands) > 1 else []
+            if not self._is_admin(user_id) and (
+                not self._service_visible(svc_q or "All Platforms")
+                or not self._range_visible(target_rng)
+            ):
+                await self.send_message(
+                    chat_id,
+                    "⚠️ This service/range is not available right now. Try another range from Live Radar.",
+                )
+                return
+            fallbacks = [c for c in fallbacks if self._range_visible(c)]
             await self._assign_and_reply(
                 chat_id,
                 user_id,
@@ -2693,6 +3398,9 @@ class TelegramBotHandler:
             self._user_state.pop(user_id, None)
             self._withdraw_method.pop(user_id, None)
             self._withdraw_amount.pop(user_id, None)
+            self._withdraw_account.pop(user_id, None)
+            if self._user_state.get(user_id) == "awaiting_withdraw_pin":
+                self._user_state.pop(user_id, None)
             await self.answer_callback(cb_id, "Cancelled")
             if message_id:
                 await self.edit_message_text(chat_id, message_id, "❌ Withdrawal cancelled.")
@@ -2943,7 +3651,7 @@ class TelegramBotHandler:
             await self.send_message(
                 chat_id,
                 "🏠 <b>Main Menu</b>",
-                reply_markup=user_menu_keyboard(is_admin=is_admin),
+                reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
             )
             return
 
@@ -3112,9 +3820,10 @@ class TelegramBotHandler:
         edit_message_id: int | None = None,
         requested_count: int | None = None,
         fallback_ranges: list[str] | None = None,
+        _is_fallback: bool = False,
     ) -> None:
         user_limit = max(1, min(15, requested_count)) if requested_count is not None else self.db.get_user_number_limit(user_id)
-        if not is_admin:
+        if not is_admin and not _is_fallback:
             rem = self._check_cooldown(user_id, seconds=1.0)
             if rem > 0:
                 await self.send_message(
@@ -3153,7 +3862,7 @@ class TelegramBotHandler:
                 self.send_message(
                     chat_id,
                     "⏳ <b>Getting your number...</b>",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                 )
             )
 
@@ -3170,6 +3879,7 @@ class TelegramBotHandler:
                     edit_message_id=loading_msg_id or edit_message_id,
                     requested_count=requested_count,
                     fallback_ranges=fallback_ranges[1:],
+                    _is_fallback=True,
                 )
                 return
             if loading_task:
@@ -3181,7 +3891,7 @@ class TelegramBotHandler:
                 await self.send_message(
                     chat_id,
                     "⚠️ No active range found right now. Please try again later.",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                 )
             return
 
@@ -3208,6 +3918,7 @@ class TelegramBotHandler:
                     edit_message_id=loading_msg_id or edit_message_id,
                     requested_count=requested_count,
                     fallback_ranges=fallback_ranges[1:],
+                    _is_fallback=True,
                 )
                 return
             first_err = next((r for r in batch_results if isinstance(r, StexSMSError)), None)
@@ -3222,7 +3933,7 @@ class TelegramBotHandler:
                 await self.send_message(
                     chat_id,
                     err_msg,
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                 )
             return
 
@@ -3244,7 +3955,7 @@ class TelegramBotHandler:
                 await self.send_message(
                     chat_id,
                     "⚠️ Could not reserve numbers right now. Please try again.",
-                    reply_markup=user_menu_keyboard(is_admin=is_admin),
+                    reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                 )
             return
 
@@ -3284,7 +3995,7 @@ class TelegramBotHandler:
                     self.send_message(
                         chat_id,
                         "✅ <b>Number Ready</b>",
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     ),
                     self.send_message(chat_id, card_text, reply_markup=card_markup),
                 )
@@ -3307,6 +4018,7 @@ class TelegramBotHandler:
         edit_message_id: int | None = None,
         requested_count: int | None = None,
         fallback_ranges: list[str] | None = None,
+        _is_fallback: bool = False,
     ) -> None:
         is_admin = self._is_admin(user_id)
         svc = service_name or self._user_service.get(user_id) or "Any Service"
@@ -3325,9 +4037,26 @@ class TelegramBotHandler:
                 forced_provider = "ivas"
                 range_name = range_name[3:]
 
+        async def _try_fallback(edit_id: int | None = None) -> bool:
+            """Try the next range/API (e.g. Nigeria on another panel)."""
+            if not fallback_ranges:
+                return False
+            await self._assign_and_reply(
+                chat_id,
+                user_id,
+                range_name=fallback_ranges[0],
+                service_name=service_name,
+                changed=changed,
+                edit_message_id=edit_id or edit_message_id,
+                requested_count=requested_count,
+                fallback_ranges=fallback_ranges[1:],
+                _is_fallback=True,
+            )
+            return True
+
         if self._is_mk_enabled() and forced_provider is None:
             user_limit = max(1, min(15, requested_count)) if requested_count is not None else self.db.get_user_number_limit(user_id)
-            if not is_admin:
+            if not is_admin and not _is_fallback:
                 rem = self._check_cooldown(user_id, seconds=1.0)
                 if rem > 0:
                     await self.send_message(
@@ -3366,7 +4095,7 @@ class TelegramBotHandler:
                     self.send_message(
                         chat_id,
                         "⏳ <b>Getting your number...</b>",
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     )
                 )
 
@@ -3376,13 +4105,15 @@ class TelegramBotHandler:
                 if loading_task:
                     loading_res = await loading_task
                     loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
+                if await _try_fallback(loading_msg_id):
+                    return
                 if loading_msg_id:
                     await self.edit_message_text(chat_id, loading_msg_id, "⚠️ No active range found right now. Please try again later.")
                 else:
                     await self.send_message(
                         chat_id,
                         "⚠️ No active range found right now. Please try again later.",
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     )
                 return
 
@@ -3404,6 +4135,8 @@ class TelegramBotHandler:
                 loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
             success_items = [r for r in batch_results if isinstance(r, dict)]
             if not success_items:
+                if await _try_fallback(loading_msg_id):
+                    return
                 first_err = next((r for r in batch_results if isinstance(r, MKNetworkError)), None)
                 if first_err and first_err.status_code >= 500:
                     self._mk_consecutive_failures += 1
@@ -3415,6 +4148,9 @@ class TelegramBotHandler:
                             service_name=service_name,
                             changed=changed,
                             edit_message_id=loading_msg_id or edit_message_id,
+                            requested_count=requested_count,
+                            fallback_ranges=fallback_ranges,
+                            _is_fallback=True,
                         )
                         return
                     err_msg = (
@@ -3428,7 +4164,7 @@ class TelegramBotHandler:
                         await self.send_message(
                             chat_id,
                             err_msg,
-                            reply_markup=user_menu_keyboard(is_admin=is_admin),
+                            reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                         )
                     return
                 err_msg = (
@@ -3442,7 +4178,7 @@ class TelegramBotHandler:
                     await self.send_message(
                         chat_id,
                         err_msg,
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     )
                 return
             self._mk_consecutive_failures = 0
@@ -3463,7 +4199,7 @@ class TelegramBotHandler:
                     await self.send_message(
                         chat_id,
                         "⚠️ Could not reserve numbers right now. Please try again.",
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     )
                 return
 
@@ -3503,7 +4239,7 @@ class TelegramBotHandler:
                         self.send_message(
                             chat_id,
                             "✅ <b>Number Ready</b>",
-                            reply_markup=user_menu_keyboard(is_admin=is_admin),
+                            reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                         ),
                         self.send_message(chat_id, card_text, reply_markup=card_markup),
                     )
@@ -3519,7 +4255,7 @@ class TelegramBotHandler:
 
         if self._is_miahsms_enabled() and forced_provider in (None, "miahsms"):
             user_limit = self.db.get_user_number_limit(user_id)
-            if not is_admin:
+            if not is_admin and not _is_fallback:
                 rem = self._check_cooldown(user_id, seconds=1.0)
                 if rem > 0:
                     await self.send_message(
@@ -3558,7 +4294,7 @@ class TelegramBotHandler:
                     self.send_message(
                         chat_id,
                         "⏳ <b>Getting your number...</b>",
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     )
                 )
 
@@ -3568,13 +4304,15 @@ class TelegramBotHandler:
                 if loading_task_ms:
                     loading_res = await loading_task_ms
                     loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
+                if await _try_fallback(loading_msg_id):
+                    return
                 if loading_msg_id:
                     await self.edit_message_text(chat_id, loading_msg_id, "⚠️ No active range found right now. Please try again later.")
                 else:
                     await self.send_message(
                         chat_id,
                         "⚠️ No active range found right now. Please try again later.",
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     )
                 return
 
@@ -3591,6 +4329,8 @@ class TelegramBotHandler:
                 loading_msg_id = int((loading_res or {}).get("result", {}).get("message_id") or 0) or None
             success_items = [r for r in batch_results if isinstance(r, dict)]
             if not success_items:
+                if await _try_fallback(loading_msg_id):
+                    return
                 first_err = next((r for r in batch_results if isinstance(r, MiahSMSError)), None)
                 err_msg = (
                     f"⚠️ MiahSMS ({first_err.status_code}): <code>{html.escape(first_err.message)}</code>"
@@ -3603,7 +4343,7 @@ class TelegramBotHandler:
                     await self.send_message(
                         chat_id,
                         err_msg,
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     )
                 return
 
@@ -3625,7 +4365,7 @@ class TelegramBotHandler:
                     await self.send_message(
                         chat_id,
                         "⚠️ Could not reserve numbers right now. Please try again.",
-                        reply_markup=user_menu_keyboard(is_admin=is_admin),
+                        reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                     )
                 return
 
@@ -3665,7 +4405,7 @@ class TelegramBotHandler:
                         self.send_message(
                             chat_id,
                             "✅ <b>Number Ready</b>",
-                            reply_markup=user_menu_keyboard(is_admin=is_admin),
+                            reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
                         ),
                         self.send_message(chat_id, card_text, reply_markup=card_markup),
                     )
@@ -3694,6 +4434,7 @@ class TelegramBotHandler:
                 edit_message_id=edit_message_id,
                 requested_count=requested_count,
                 fallback_ranges=fallback_ranges,
+                _is_fallback=_is_fallback,
             )
             return
 
@@ -3712,6 +4453,7 @@ class TelegramBotHandler:
                 edit_message_id=edit_message_id,
                 requested_count=requested_count,
                 fallback_ranges=fallback_ranges,
+                _is_fallback=_is_fallback,
             )
             return
 
@@ -3722,10 +4464,12 @@ class TelegramBotHandler:
             service_name=service_name,
         )
         if not assigned:
+            if await _try_fallback():
+                return
             await self.send_message(
                 chat_id,
                 "⚠️ No fresh numbers available right now. Please try another country or try again later.",
-                reply_markup=user_menu_keyboard(is_admin=is_admin),
+                reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
             )
             return
 
@@ -3750,7 +4494,7 @@ class TelegramBotHandler:
             await self.send_message(
                 chat_id,
                 "✅ <b>Number Ready</b>",
-                reply_markup=user_menu_keyboard(is_admin=is_admin),
+                reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
             )
             await self.send_message(chat_id, card_text, reply_markup=card_markup)
 
@@ -3953,22 +4697,25 @@ class TelegramBotHandler:
             f"👑 <b>Ranges for</b> {html.escape(svc_name)} - {flag} {html.escape(cty_key)}",
             "",
             (
-                "Tap any range below to instantly get <b>2 numbers</b> from that live panel!"
+                "Tap any range below to instantly get <b>2 numbers</b> from that <b>same live panel</b> "
+                "(VX / SX / MS / MK shown on each button)."
                 if sorted_rngs
                 else f"<i>No ranges found for {html.escape(cty_disp)}.</i>"
             ),
         ]
         buttons: list[list[dict[str, Any]]] = []
+        panel_tags = {"voltx": "VX", "stex": "SX", "miahsms": "MS", "mk": "MK"}
         for (rng_code, prov), cnt in sorted_rngs:
+            tag = panel_tags.get(prov, "AUTO")
             buttons.append([{
-                "text": f"📶 {rng_code} ({cnt})",
+                "text": f"📲 {rng_code} · {tag} ({cnt}) — Get Number",
                 "callback_data": f"radar_get:{prov}|{rng_code}|{svc_name[:20]}",
                 "style": "success",
             }])
         buttons.append([{"text": "⬅️ Back", "callback_data": f"radar_svc:{svc_name[:48]}", "style": "danger"}])
         return "\n".join(lines), {"inline_keyboard": buttons}
 
-    def _find_custom_range_candidates(self, raw_input: str) -> list[str]:
+    def _find_custom_range_candidates(self, raw_input: str, allow_all: bool = False) -> list[str]:
         """Match a user prefix/range (e.g. 26136XXX, 880, 225070, 5115) against active enabled panels,
         prioritizing panels that actually received live OTPs for that range in the last 60 min."""
         raw = raw_input.strip().lstrip("+").upper()
@@ -3987,7 +4734,9 @@ class TelegramBotHandler:
             if tr_digits == digits or tr_digits.startswith(digits) or digits.startswith(tr_digits):
                 live_prov_hits[prov] = live_prov_hits.get(prov, 0) + int(tr.get("cnt") or 0)
 
-        scored: list[tuple[int, int, int, int, str]] = []
+        # Tie / fallback priority when live activity is equal: VX > SX > MS > MK
+        prov_priority = {"voltx": 0, "stex": 1, "miahsms": 2, "mk": 3}
+        scored: list[tuple[int, int, int, int, int, str]] = []
         for row in self.db.get_dynamic_ranges():
             if not row.get("is_active", 1):
                 continue
@@ -4019,16 +4768,19 @@ class TelegramBotHandler:
             if not row_digits:
                 continue
             live_rank = -live_prov_hits.get(prov_key, 0)
+            pri = prov_priority.get(prov_key, 9)
             is_exc = 0 if "excellent" in str(row.get("health") or "").lower() else 1
             if row_digits == digits or bare.upper() == raw:
-                scored.append((live_rank, 0, is_exc, len(row_digits), rc))
+                scored.append((live_rank, pri, 0, is_exc, len(row_digits), rc))
             elif row_digits.startswith(digits):
-                scored.append((live_rank, 1, is_exc, len(row_digits), rc))
+                scored.append((live_rank, pri, 1, is_exc, len(row_digits), rc))
             elif digits.startswith(row_digits):
-                scored.append((live_rank, 2, is_exc, -len(row_digits), rc))
+                scored.append((live_rank, pri, 2, is_exc, -len(row_digits), rc))
 
-        scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-        candidates = [item[4] for item in scored]
+        scored.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
+        # Default-hide: only ranges the admin turned ON can be taken,
+        # even when the user types the range in Custom Number / Radar.
+        candidates = [item[5] for item in scored if allow_all or self._range_visible(item[5])]
 
         rng_val = raw if raw.endswith("X") else f"{digits}XXX"
         fallbacks: list[tuple[int, str]] = []
@@ -4043,7 +4795,7 @@ class TelegramBotHandler:
         fallbacks.sort(key=lambda x: x[0])
 
         for _, fb in fallbacks:
-            if fb not in candidates:
+            if fb not in candidates and (allow_all or self._range_visible(fb)):
                 candidates.append(fb)
         return candidates
 
@@ -4082,8 +4834,18 @@ class TelegramBotHandler:
             f"🆔 <b>User ID:</b> <code>{user_id}</code>",
             f"💰 <b>Balance:</b> <code>{bal_str}</code>",
             f"📱 <b>Today OTP:</b> <code>{today_otp}</code>",
+            f"🔐 <b>Withdraw PIN:</b> {'Set ✅' if self.db.has_withdraw_pin(user_id) else 'Not set'}",
         ]
         return "\n".join(lines)
+
+    @staticmethod
+    def _profile_reply_markup() -> dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [{"text": "📊 Work History", "callback_data": "work_history", "style": "primary"}],
+                [{"text": "🔐 Set / Change Withdraw PIN", "callback_data": "set_withdraw_pin", "style": "success"}],
+            ]
+        }
 
     async def _profile_countdown_updater(
         self,
@@ -4094,24 +4856,41 @@ class TelegramBotHandler:
         username: str | None,
         initial_text: str,
     ) -> None:
+        """Keep the open My Profile card live: edit it in place whenever the
+        balance or today's OTP count changes (checked every 2 seconds), so
+        the user sees the new balance in realtime as codes arrive."""
         last_text = initial_text
-        while self._user_state.get(user_id) == "viewing_profile":
-            await asyncio.sleep(1)
-            if self._user_state.get(user_id) != "viewing_profile":
-                break
-            if not self.db.get_user_active_mk_requests(user_id):
-                break
-            new_text = self._render_profile_text(user_id, full_name, username)
-            if new_text == last_text:
-                continue
-            res = await self.edit_message_text(chat_id, message_id, new_text)
-            if res and res.get("ok"):
-                last_text = new_text
-            elif res and res.get("error_code") == 429:
-                retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
-                await asyncio.sleep(retry_after)
-            elif res and res.get("error_code") == 400 and "not modified" not in str(res.get("description", "")).lower():
-                break
+        # Stop after 30 minutes so an abandoned profile card does not poll
+        # forever; reopening My Profile starts live updates again.
+        deadline = time.monotonic() + 30 * 60
+        try:
+            while self._user_state.get(user_id) == "viewing_profile":
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(2)
+                if self._user_state.get(user_id) != "viewing_profile":
+                    break
+                new_text = await asyncio.to_thread(
+                    self._render_profile_text, user_id, full_name, username
+                )
+                if new_text == last_text:
+                    continue
+                res = await self.edit_message_text(
+                    chat_id, message_id, new_text,
+                    reply_markup=self._profile_reply_markup(),
+                )
+                if res and res.get("ok"):
+                    last_text = new_text
+                elif res and res.get("error_code") == 429:
+                    retry_after = int((res.get("parameters") or {}).get("retry_after", 3))
+                    await asyncio.sleep(retry_after)
+                elif res and res.get("error_code") == 400 and "not modified" not in str(res.get("description", "")).lower():
+                    break
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self._profile_tasks.get(user_id) is asyncio.current_task():
+                self._profile_tasks.pop(user_id, None)
 
     async def _send_profile(
         self,
@@ -4122,17 +4901,21 @@ class TelegramBotHandler:
         is_admin: bool,
     ) -> None:
         self._stop_traffic_task(user_id)
+        self._stop_profile_task(user_id)
         self._user_state[user_id] = "viewing_profile"
         text = self._render_profile_text(user_id, full_name, username)
-        await self.send_message(
+        sent = await self.send_message(
             chat_id,
             text,
-            reply_markup={
-                "inline_keyboard": [
-                    [{"text": "📊 Work History", "callback_data": "work_history", "style": "primary"}]
-                ]
-            },
+            reply_markup=self._profile_reply_markup(),
         )
+        message_id = int(((sent or {}).get("result") or {}).get("message_id") or 0)
+        if message_id:
+            self._profile_tasks[user_id] = asyncio.create_task(
+                self._profile_countdown_updater(
+                    chat_id, user_id, message_id, full_name, username, text
+                )
+            )
 
     async def _send_work_history_xlsx(self, chat_id: int, user_id: int, full_name: str) -> None:
         try:
@@ -4419,7 +5202,7 @@ class TelegramBotHandler:
             await self.send_message(
                 chat_id,
                 "ℹ️ You don't have a number yet. Tap <b>Get Number</b> first.",
-                reply_markup=user_menu_keyboard(is_admin=is_admin),
+                reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
             )
             return
 
@@ -4428,7 +5211,7 @@ class TelegramBotHandler:
             await self.send_message(
                 chat_id,
                 f"📭 No SMS received yet for <code>{html.escape(current['number'])}</code>.",
-                reply_markup=user_menu_keyboard(is_admin=is_admin),
+                reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin),
             )
             return
 
@@ -4439,7 +5222,7 @@ class TelegramBotHandler:
                 f"\n• <b>{html.escape(m.get('source') or 'Unknown')}</b>{otp_part}\n"
                 f"<pre>{html.escape(m.get('message') or '')}</pre>"
             )
-        await self.send_message(chat_id, "\n".join(lines), reply_markup=user_menu_keyboard(is_admin=is_admin))
+        await self.send_message(chat_id, "\n".join(lines), reply_markup=self._user_menu_keyboard(user_id, is_admin=is_admin))
 
     async def _handle_mk_whoami(self, chat_id: int) -> None:
         if not self.mk.is_configured:
@@ -4513,6 +5296,49 @@ class TelegramBotHandler:
             )
         await self.send_message(chat_id, "\n".join(lines), reply_markup=self._admin_kb())
 
+    @staticmethod
+    def _lookup_sms_lines(sms_list: list[dict[str, Any]], start: int = 1) -> list[str]:
+        bdt = datetime.timezone(datetime.timedelta(hours=6))
+        lines: list[str] = []
+        for i, m in enumerate(sms_list, start=start):
+            when = datetime.datetime.fromtimestamp(
+                int(m.get("created_at") or 0), tz=bdt
+            ).strftime("%d %b %I:%M %p")
+            svc = html.escape(str(m.get("source") or "Unknown"))
+            code = html.escape(str(m.get("otp") or "-"))
+            earned = float(m.get("user_earned_bdt") or 0)
+            lines.append(
+                f"{i}. <b>{svc}</b> | <code>+{html.escape(str(m.get('number') or ''))}</code>\n"
+                f"    Code: <code>{code}</code> | +{earned:g} ৳ | {when}"
+            )
+        return lines
+
+    @staticmethod
+    def _lookup_sms_markup(
+        uid: int, sms_list: list[dict[str, Any]], offset: int, total: int
+    ) -> dict[str, Any] | None:
+        if not sms_list:
+            return None
+        rows: list[list[dict[str, Any]]] = []
+        row: list[dict[str, Any]] = []
+        for i, m in enumerate(sms_list, start=offset + 1):
+            row.append({
+                "text": f"📩 {i} Full SMS",
+                "callback_data": f"lookup_sms:{m['id']}",
+                "style": "primary",
+            })
+            if len(row) == 2:
+                rows.append(row); row = []
+        if row:
+            rows.append(row)
+        if offset + len(sms_list) < total:
+            rows.append([{
+                "text": "⬇️ Aro 10 SMS",
+                "callback_data": f"lookup_more:{uid}:{offset + len(sms_list)}",
+                "style": "success",
+            }])
+        return {"inline_keyboard": rows}
+
     async def _process_user_lookup(self, chat_id: int, query: str) -> None:
         info = self.db.lookup_user_details(query)
         if not info:
@@ -4557,7 +5383,31 @@ class TelegramBotHandler:
             lines.append("\n📜 <b>Last Actions:</b>")
             for lg in info["recent_logs"]:
                 lines.append(f"• <code>{html.escape(lg['action'])}</code>")
-        await self.send_message(chat_id, "\n".join(lines), reply_markup=self._admin_kb())
+
+        details = self.db.get_user_code_details(uid, limit=10, offset=0)
+        if details["services"]:
+            lines.append("\n🧩 <b>Service-wise Codes:</b>")
+            for sv in details["services"]:
+                lines.append(
+                    f"• <b>{html.escape(str(sv['service']))}</b>: {sv['codes']} code "
+                    f"({float(sv['earned'] or 0):.2f} ৳)"
+                )
+        if details["numbers"]:
+            lines.append("\n📱 <b>Number-wise Codes (1 number e koyta):</b>")
+            for nm in details["numbers"]:
+                lines.append(
+                    f"• <code>+{html.escape(str(nm['number']))}</code> — "
+                    f"<b>{nm['codes']} code</b> ({html.escape(str(nm.get('services') or ''))})"
+                )
+        sms_list = details["sms"]
+        markup = self._lookup_sms_markup(uid, sms_list, offset=0, total=details["total"])
+        if sms_list:
+            lines.append(f"\n📩 <b>Last {len(sms_list)} SMS</b> (mot {details['total']}):")
+            lines.extend(self._lookup_sms_lines(sms_list, start=1))
+            lines.append("\nFull SMS dekhte niche button chap dao 👇")
+        else:
+            lines.append("\n📩 Ei user ekhono kono code ane nai.")
+        await self.send_message(chat_id, "\n".join(lines), reply_markup=markup or self._admin_kb())
 
     async def send_full_report(
         self,
@@ -4890,6 +5740,76 @@ class TelegramBotHandler:
                 reply_markup=kb,
             )
 
+    async def apply_lucky_code(self, user_id: int, earn: float) -> float:
+        """Admin-controlled lucky bonus: random codes pay extra to the user."""
+        if earn <= 0 or self.db.get_setting("lucky_enabled", "off") != "on":
+            return earn
+        try:
+            chance = float(self.db.get_setting("lucky_chance_pct", "5") or 5)
+            bonus = round(float(self.db.get_setting("lucky_bonus_tk", "2") or 2), 2)
+        except ValueError:
+            return earn
+        if bonus <= 0 or chance <= 0 or random.random() * 100 >= min(chance, 100):
+            return earn
+        self.db.adjust_user_balance(user_id, "add", bonus)
+        try:
+            await self.send_message(
+                user_id,
+                f"🍀 <b>Lucky Code!</b>\nExtra bonus added: <b>+{bonus:g} tk</b> 🎉",
+            )
+        except Exception:
+            pass
+        return round(earn + bonus, 2)
+
+    async def _process_lucky_code(self, chat_id: int, raw: str) -> None:
+        text = raw.strip().lower()
+        if text == "off":
+            self.db.set_setting("lucky_enabled", "off")
+            await self.send_message(chat_id, "🍀 Lucky Code <b>OFF</b> kore dilam.", reply_markup=self._admin_kb())
+            return
+        parts = text.replace("%", "").split()
+        try:
+            chance = float(parts[0]); bonus = round(float(parts[1]), 2)
+            if not (0 < chance <= 100) or bonus <= 0:
+                raise ValueError
+        except (ValueError, IndexError):
+            await self.send_message(
+                chat_id,
+                "⚠️ Format: <code>5 2</code> (5% chance, 2 tk bonus) ba <code>off</code>",
+                reply_markup=self._admin_kb(),
+            )
+            return
+        self.db.set_setting("lucky_enabled", "on")
+        self.db.set_setting("lucky_chance_pct", f"{chance:g}")
+        self.db.set_setting("lucky_bonus_tk", f"{bonus:g}")
+        await self.send_message(
+            chat_id,
+            f"✅ 🍀 <b>Lucky Code ON</b> — {chance:g}% code e user extra <b>{bonus:g} tk</b> pabe.",
+            reply_markup=self._admin_kb(),
+        )
+
+    async def _process_number_timer(self, chat_id: int, raw: str) -> None:
+        global _NUMBER_TIMER_MINUTES
+        try:
+            minutes = int(float(raw.strip()))
+            if minutes < 0 or minutes > 1440:
+                raise ValueError
+        except ValueError:
+            await self.send_message(
+                chat_id,
+                "⚠️ Minute pathao, jemon <code>30</code>, <code>60</code>, bondho korte <code>0</code>",
+                reply_markup=self._admin_kb(),
+            )
+            return
+        _NUMBER_TIMER_MINUTES = minutes
+        self.db.set_setting("number_timer_minutes", str(minutes))
+        msg = (
+            "⏳ Number Timer <b>OFF</b> — number auto-expire hobe na."
+            if minutes == 0
+            else f"✅ ⏳ <b>Number Timer {minutes} min</b> — code na ashle {minutes} min por number auto-release hobe, user card eo dekhabe."
+        )
+        await self.send_message(chat_id, msg, reply_markup=self._admin_kb())
+
     async def _process_min_withdraw(self, chat_id: int, raw: str) -> None:
         try:
             val = round(float(raw.strip()), 2)
@@ -5082,6 +6002,7 @@ class TelegramBotHandler:
             )
             return
 
+        old_bal = self.db.get_user_balance(target_uid)
         new_bal = self.db.adjust_user_balance(target_uid, mode, amount)
         if new_bal is None:
             await self.send_message(
@@ -5099,45 +6020,229 @@ class TelegramBotHandler:
         )
         if mode == "add" and amount > 0:
             amt_str = f"{amount:g}" if round(amount, 2) == round(amount, 1) else f"{amount:.2f}"
+            unlock_line = ""
+            if old_bal < WITHDRAW_UNLOCK_BALANCE <= new_bal:
+                unlock_line = "\n🎉 <b>Withdraw Unlocked!</b> The 𝗪𝗜𝗧𝗛𝗗𝗥𝗔𝗪 button is now in your menu below 👇"
             await self.send_message(
                 target_uid,
-                f"🎁 <b>Bonus Added!</b>\nAdmin added <b>+{amt_str} tk</b> to your balance.\n💰 Balance: <b>{bal_str} tk</b>",
+                f"🎁 <b>Bonus Added!</b>\nAdmin added <b>+{amt_str} tk</b> to your balance.\n💰 Balance: <b>{bal_str} tk</b>{unlock_line}",
+                # Carry the refreshed menu so WITHDRAW appears at once if
+                # this bonus pushed the user to 205+ tk.
+                reply_markup=self._user_menu_keyboard(target_uid),
             )
+
+    def _country_rate_groups(self) -> dict[str, dict[str, Any]]:
+        """Country -> {label, ranges[]} from catalog + live dynamic ranges."""
+        groups: dict[str, dict[str, Any]] = {}
+
+        def add(country: str, label: str, code: str) -> None:
+            country = country.strip()
+            if not country or country.lower() == "unknown":
+                return
+            g = groups.setdefault(country, {"label": label, "ranges": []})
+            if code and code not in g["ranges"]:
+                g["ranges"].append(code)
+
+        for c in MK_CATALOG:
+            add(c.country, c.label, c.range_code)
+        # Nigeria is always available in Instagram, so it is always settable.
+        add("Nigeria", "🇳🇬 Nigeria", "234XXX")
+        for row in self.db.get_dynamic_ranges():
+            code = str(row.get("range_code") or "").strip()
+            country = str(row.get("country") or "").strip()
+            bare = code
+            for pfx in ("MS:", "SX:", "VX:"):
+                if bare.startswith(pfx):
+                    bare = bare[len(pfx):]
+                    break
+            if not country or country.lower() == "unknown":
+                country = country_for_range(bare)
+            flag, _ = format_country_with_flag(country, bare)
+            add(country, f"{flag} {country}", code)
+        return groups
+
+    @staticmethod
+    def _extract_provider_rate(obj: Any) -> float:
+        """Provider payout from an API object, any common field name."""
+        if not isinstance(obj, dict):
+            return 0.0
+        for k in ("provider_rate", "rate_bdt", "payout_bdt", "earning_bdt",
+                  "price_bdt", "bdt", "rate", "price", "payout", "earning", "amount"):
+            v = obj.get(k)
+            if v is not None:
+                try:
+                    r = float(str(v).replace("$", "").replace(",", "").strip() or 0)
+                except ValueError:
+                    r = 0.0
+                if r > 0:
+                    return r
+        for k in ("rate_usd", "payout_usd", "earning_usd", "usd"):
+            v = obj.get(k)
+            if v is not None:
+                try:
+                    r = round(float(str(v).replace("$", "").strip() or 0) * 100, 4)
+                except ValueError:
+                    r = 0.0
+                if r > 0:
+                    return r
+        return 0.0
+
+    @staticmethod
+    def _bare_range(code: str) -> str:
+        for pfx in ("MS:", "SX:", "VX:", "IV:"):
+            if code.startswith(pfx):
+                return code[len(pfx):]
+        return code
+
+    def _country_rate_line(self, country: str, group: dict[str, Any], custom: dict[str, float]) -> str:
+        # User rate: country key/prefix wins, else per-range effective.
+        user_rates: list[float] = []
+        provider_rates: list[float] = []
+        for code in group["ranges"]:
+            bare = self._bare_range(code).upper()
+            user_rates.append(
+                self.db.get_effective_user_rate(code, get_default_user_rate(bare))
+            )
+            mk_bdt = (
+                self.db.get_provider_rate(code)
+                or RANGE_RATES.get(bare, (0.0, 0.0))[0]
+                or DEFAULT_PROVIDER_RATE_BDT
+            )
+            provider_rates.append(mk_bdt)
+        user_str = "/".join(f"{r:g}" for r in sorted(set(user_rates))) or "0"
+        custom_tag = " ✏️" if (
+            country.upper() in custom
+            or any(self._bare_range(c).upper() in custom or c.upper() in custom for c in group["ranges"])
+        ) else ""
+        if provider_rates and user_rates:
+            profits = sorted({round(p - u, 2) for p in provider_rates for u in user_rates})
+            profit_str = "/".join(f"{r:g}" for r in profits)
+            prov_str = "/".join(f"{r:g}" for r in sorted(set(provider_rates)))
+            return (
+                f"{group['label']} → User <b>{user_str} tk</b>{custom_tag} | "
+                f"Provider {prov_str} tk | Profit <b>{profit_str} tk/code</b>"
+            )
+        return f"{group['label']} → User <b>{user_str} tk</b>{custom_tag}"
 
     async def _send_set_rate_prompt(self, chat_id: int) -> None:
         custom = self.db.get_custom_user_rates()
-        lines = ["💱 <b>User Per-OTP Rates</b>\n"]
-        for rcode, (mk_bdt, _usd) in sorted(RANGE_RATES.items()):
-            default_rate = get_default_user_rate(rcode)
-            eff = custom.get(rcode, default_rate)
-            tag = " ✏️" if rcode in custom else ""
-            lines.append(f"• <code>{rcode}</code> → <b>{eff:g} tk</b> (MK {mk_bdt:g}){tag}")
+        groups = self._country_rate_groups()
+        lines = [
+            "💱 <b>Country-wise User Rate (per OTP code)</b>",
+            "Admin je country te jot tk set korbe, user code proti tot tk pabe.",
+            "Profit = Provider rate − User rate",
+            "API te rate na paile default: Provider 1.53 tk, User 1 tk, Profit 0.53 tk/code\n",
+        ]
+        for country in sorted(groups):
+            lines.append(self._country_rate_line(country, groups[country], custom))
         lines.append(
-            "\nSend <code>RANGE_CODE RATE</code> to override (e.g. <code>393XXX 0.25</code>)\n"
-            "Or <code>RANGE_CODE reset</code> to restore default rate."
+            "\nSet korte pathao: <code>CountryName RATE</code>"
+            "\nExample: <code>Nigeria 1.5</code>  •  <code>Italy 0.25</code>"
+            "\nRange diyeo hobe: <code>393XXX 0.25</code>"
+            "\nDefault firate: <code>Nigeria reset</code>"
+            "\nProvider rate set korte: <code>Nigeria provider 1.53</code>"
         )
-        text = "\n".join(lines)
-        if len(text) > 3900:
-            text = text[:3850] + "\n..."
-        await self.send_message(chat_id, text, reply_markup=cancel_keyboard())
+        # Send in chunks so a long country list never breaks the limit.
+        chunk = ""
+        first = True
+        for line in lines:
+            if len(chunk) + len(line) + 1 > 3500 and chunk:
+                await self.send_message(
+                    chat_id, chunk,
+                    reply_markup=cancel_keyboard() if first else None,
+                )
+                first = False
+                chunk = ""
+            chunk = f"{chunk}\n{line}" if chunk else line
+        if chunk:
+            await self.send_message(
+                chat_id, chunk,
+                reply_markup=cancel_keyboard() if first else None,
+            )
 
     async def _process_set_rate(self, chat_id: int, raw: str) -> None:
         parts = raw.strip().split()
-        if len(parts) != 2:
+        if len(parts) < 2:
             await self.send_message(
                 chat_id,
-                "⚠️ Format: <code>RANGE_CODE RATE</code> (e.g. <code>IT_2 0.8</code>) or <code>IT_2 reset</code>",
+                "⚠️ Format: <code>Nigeria 1.5</code> or <code>Italy 0.25</code> or <code>Nigeria reset</code>",
                 reply_markup=self._admin_kb(),
             )
             return
 
-        rcode = parts[0].upper()
-        val_raw = parts[1].lower()
-        if val_raw == "reset":
-            self.db.set_custom_user_rate(rcode, None)
+        val_raw = parts[-1].lower()
+        set_provider = len(parts) >= 3 and parts[-2].lower() == "provider"
+        target = " ".join(parts[:-2] if set_provider else parts[:-1]).strip()
+        groups = self._country_rate_groups()
+
+        # Resolve target: country name, range code, or digit prefix.
+        country: str | None = None
+        for name in groups:
+            if name.lower() == target.lower():
+                country = name
+                break
+        range_only: str | None = None
+        if country is None:
+            t_up = target.upper()
+            for name, g in groups.items():
+                if any(c.upper() == t_up or self._bare_range(c).upper() == t_up for c in g["ranges"]):
+                    country = name
+                    range_only = t_up
+                    break
+            if country is None and t_up in RANGE_RATES:
+                range_only = t_up
+            if country is None and target.isdigit():
+                for name, g in groups.items():
+                    if any(
+                        "".join(ch for ch in self._bare_range(c) if ch.isdigit()).startswith(target)
+                        for c in g["ranges"]
+                    ):
+                        country = name
+                        break
+        if country is None and range_only is None:
             await self.send_message(
                 chat_id,
-                f"♻️ Reset <code>{html.escape(rcode)}</code> to default half MK rate.",
+                f"⚠️ Country/range <code>{html.escape(target)}</code> pawa gelo na. "
+                "Set Rate list theke exact country name likho, jemon <code>Nigeria 1.5</code>.",
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        # Keys to write: country name + digit prefix + every range variant,
+        # so the rate applies on every API (MK/MS/SX/VX/IVAS) and future ranges.
+        keys: list[str] = []
+        if range_only and country is None:
+            keys = [range_only]
+            label = range_only
+        elif range_only:
+            keys = [range_only]
+            label = f"{groups[country]['label']} ({range_only})"
+        else:
+            label = groups[country]["label"]
+            keys.append(country.upper())
+            prefixes = {
+                "".join(ch for ch in self._bare_range(c) if ch.isdigit())
+                for c in groups[country]["ranges"]
+            }
+            # Common digit prefix of the country's ranges (Nigeria -> 234).
+            if prefixes:
+                common = os.path.commonprefix(sorted(prefixes))
+                if len(common) >= 2:
+                    keys.append(common)
+            for code in groups[country]["ranges"]:
+                bare = self._bare_range(code).upper()
+                keys += [bare, f"MS:{bare}", f"SX:{bare}", f"VX:{bare}"]
+        keys = list(dict.fromkeys(keys))
+
+        if val_raw == "reset":
+            for k in keys:
+                if set_provider:
+                    self.db.set_custom_provider_rate(k, None)
+                else:
+                    self.db.set_custom_user_rate(k, None)
+            await self.send_message(
+                chat_id,
+                f"♻️ <b>{html.escape(label)}</b> rate default e fire gelo.",
                 reply_markup=self._admin_kb(),
             )
             return
@@ -5149,15 +6254,70 @@ class TelegramBotHandler:
         except ValueError:
             await self.send_message(
                 chat_id,
-                "⚠️ Invalid rate amount.",
+                "⚠️ Invalid rate amount. Example: <code>Nigeria 1.5</code>",
                 reply_markup=self._admin_kb(),
             )
             return
 
-        self.db.set_custom_user_rate(rcode, rate_bdt)
+        for k in keys:
+            if set_provider:
+                self.db.set_custom_provider_rate(k, rate_bdt)
+            else:
+                self.db.set_custom_user_rate(k, rate_bdt)
+
+        if set_provider:
+            # Show resulting profit with the current user rate.
+            user_rate = self.db.get_effective_user_rate(
+                groups[country]["ranges"][0] if country else (range_only or ""),
+                get_default_user_rate(
+                    self._bare_range(groups[country]["ranges"][0]).upper() if country else (range_only or "")
+                ),
+            ) if (country or range_only) else 0.0
+            profit = round(rate_bdt - user_rate, 2)
+            await self.send_message(
+                chat_id,
+                (
+                    f"✅ <b>{html.escape(label)}</b> provider rate set: <b>{rate_bdt:g} tk/code</b>\n"
+                    f"User rate: <b>{user_rate:g} tk</b> | Profit: <b>{profit:g} tk/code</b>"
+                    f"\n100 code e profit: <b>{round(profit * 100, 2):g} tk</b>"
+                ),
+                reply_markup=self._admin_kb(),
+            )
+            return
+
+        # Profit view for this country/range.
+        provider_rates: list[float] = []
+        if country:
+            for code in groups[country]["ranges"]:
+                mk_bdt = (
+                    self.db.get_provider_rate(code)
+                    or RANGE_RATES.get(self._bare_range(code).upper(), (0.0, 0.0))[0]
+                    or DEFAULT_PROVIDER_RATE_BDT
+                )
+                provider_rates.append(mk_bdt)
+        elif range_only:
+            mk_bdt = (
+                self.db.get_provider_rate(range_only)
+                or RANGE_RATES.get(range_only, (0.0, 0.0))[0]
+                or DEFAULT_PROVIDER_RATE_BDT
+            )
+            provider_rates.append(mk_bdt)
+        if provider_rates:
+            prov = max(provider_rates)
+            profit = round(prov - rate_bdt, 2)
+            warn = "\n⚠️ <b>User rate provider rate er cheye besi — code proti loss hobe!</b>" if profit < 0 else ""
+            profit_line = (
+                f"\nProvider rate: <b>{prov:g} tk</b> | Profit: <b>{profit:g} tk/code</b>"
+                f"\n100 code e profit: <b>{round(profit * 100, 2):g} tk</b>{warn}"
+            )
+        else:
+            profit_line = ""
         await self.send_message(
             chat_id,
-            f"✅ User OTP rate for <code>{html.escape(rcode)}</code> set to <b>{rate_bdt:g} tk</b>.",
+            (
+                f"✅ <b>{html.escape(label)}</b> user rate set: <b>{rate_bdt:g} tk/code</b>"
+                f"{profit_line}"
+            ),
             reply_markup=self._admin_kb(),
         )
 
