@@ -175,6 +175,8 @@ class BotDatabase:
         self._dirty_tables: set[str] = set()
         self.last_sync_at: int = 0
         self.sync_pending: bool = False
+        self.sync_error: str = ''
+        self._pg_ensured: bool = False
         self._init_schema()
         self._restore_from_supabase()
         # Speed: shob setting/ON-OFF list start ei memory te load, click e DB trip lagbe na
