@@ -202,32 +202,37 @@ class BotDatabase:
         return _PgConnWrapper(self._pg_pool)
 
     def _restore_from_supabase(self) -> None:
-        """Local khali thakle (restart) Supabase theke shob data namiye ano."""
+        """Start ei Supabase theke shob data namiye local e boshao.
+        Local e purono bot.db thakleo Supabase tai asol, tai always overwrite."""
         if not self._is_pg:
             return
         try:
-            with self._connect() as conn:
-                local_users = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
-                local_settings = conn.execute("SELECT COUNT(*) AS c FROM settings").fetchone()["c"]
-            # settings e seed row thakei, tai shudhu user diye bujhi local khali kina
-            if local_users:
-                return
             with self._pg_connect() as pg:
                 self._ensure_pg_tables(pg)
                 for table in _SYNC_TABLES:
                     try:
                         rows = pg.execute(f"SELECT * FROM {table}").fetchall()
-                    except Exception:
+                    except Exception as exc:
+                        print(f"[sync] restore {table} failed: {exc}", flush=True)
                         continue
                     if not rows:
                         continue
                     cols = list(rows[0].keys())
-                    ph = ",".join("?" * len(cols))
+                    # Local e j column nai, sheta bad diye baki nao
                     with self._connect() as conn:
-                        conn.executemany(
-                            f"INSERT OR IGNORE INTO {table} ({','.join(cols)}) VALUES ({ph})",
-                            [tuple(r[c] for c in cols) for r in rows],
-                        )
+                        local_cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+                    cols = [c for c in cols if c in local_cols]
+                    if not cols:
+                        continue
+                    ph = ",".join("?" * len(cols))
+                    try:
+                        with self._connect() as conn:
+                            conn.executemany(
+                                f"INSERT OR REPLACE INTO {table} ({','.join(cols)}) VALUES ({ph})",
+                                [tuple(r[c] for c in cols) for r in rows],
+                            )
+                    except Exception as exc:
+                        print(f"[sync] restore {table} failed: {exc}", flush=True)
             self._dirty_tables.clear()
             self._settings_cache.clear()
             self._enabled_services_cache = None
