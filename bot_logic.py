@@ -549,6 +549,8 @@ class TelegramBotHandler:
         except ValueError:
             _NUMBER_TIMER_MINUTES = 60
         self._user_state: dict[int, str] = {}
+        self._tg_group_lock = asyncio.Lock()
+        self._tg_group_last = 0.0
         self._user_service: dict[int, str] = {}
         self._user_number_count: dict[int, int] = {}
         self._last_range: dict[int, str] = {}
@@ -582,15 +584,27 @@ class TelegramBotHandler:
         if not self.token:
             return None
         url = f"https://api.telegram.org/bot{self.token}/{method}"
+        chat_id = payload.get("chat_id")
+        is_group = isinstance(chat_id, int) and chat_id < 0
         try:
+            if is_group and method in ("sendMessage", "editMessageText"):
+                async with self._tg_group_lock:
+                    wait = self._tg_group_last + 1.1 - time.monotonic()
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    self._tg_group_last = time.monotonic()
             resp = await self.client.post(url, json=payload, timeout=35.0)
             data = resp.json()
-            if data.get("error_code") == 429:
+            for _try in range(3):
+                if data.get("error_code") != 429:
+                    break
                 retry_after = int((data.get("parameters") or {}).get("retry_after") or 5)
                 logger.warning("Telegram 429, %ss wait kore abar pathacchi", retry_after)
                 await asyncio.sleep(min(retry_after + 1, 60))
                 resp = await self.client.post(url, json=payload, timeout=35.0)
                 data = resp.json()
+            if data.get("ok"):
+                logger.info("Telegram %s sent ok", method)
             if not data.get("ok"):
                 desc = str(data.get("description") or "").lower()
                 if "message is not modified" in desc or "message can't be edited" in desc or "query is too old" in desc:
