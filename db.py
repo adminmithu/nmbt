@@ -232,6 +232,9 @@ class BotDatabase:
             print(f"[sync] restore failed: {exc}", flush=True)
 
     def _ensure_pg_tables(self, pg: Any) -> None:
+        if self._pg_ensured:
+            return
+        self._pg_ensured = True
         pg.execute(
             "CREATE TABLE IF NOT EXISTS enabled_service_ranges "
             "(service_name TEXT NOT NULL, range_code TEXT NOT NULL, "
@@ -279,9 +282,11 @@ class BotDatabase:
                             )
                     except Exception as exc:
                         print(f"[sync] {table} failed: {exc}", flush=True)
+                        self.sync_error = f"{table}: {exc}"[:180]
                         failed.append(table)
         except Exception as exc:
             print(f"[sync] connect failed: {exc}", flush=True)
+            self.sync_error = f"connect: {exc}"[:180]
             failed = tables
         if failed:
             self._dirty_tables.update(failed)
@@ -289,6 +294,9 @@ class BotDatabase:
         else:
             self.last_sync_at = int(time.time())
             self.sync_pending = False
+            self.sync_error = ''
+        self.sync_error = ''
+        self._pg_ensured = False
 
     def _sync_loop(self) -> None:
         while True:
