@@ -95,12 +95,15 @@ class _PgConnWrapper:
                 self._conn.execute(stmt_clean)
 
 
+# Chhoto boro SHOB table Supabase e save hobe (Prime er order)
 _SYNC_TABLES = [
     "numbers", "users", "settings", "user_number_history", "deliveries",
     "mk_requests", "seen_sms_ids", "hidden_ranges", "hidden_services",
     "enabled_services", "enabled_ranges", "enabled_service_ranges", "user_logs", "dynamic_ranges",
     "custom_user_rates", "withdraw_requests", "messages", "radar_hits",
 ]
+# Boro history table: full na pathiye shudhu notun row pathai, tai sync atke na
+_APPEND_TABLES = {"messages", "radar_hits", "user_logs", "seen_sms_ids"}
 
 
 class _LocalConn:
@@ -272,9 +275,17 @@ class BotDatabase:
                 self._ensure_pg_tables(pg)
                 for table in tables:
                     try:
-                        with self._connect() as conn:
-                            rows = conn.execute(f"SELECT * FROM {table}").fetchall()
-                        pg.execute(f"DELETE FROM {table}")
+                        if table in _APPEND_TABLES:
+                            try:
+                                mx = pg.execute(f"SELECT COALESCE(MAX(id),0) AS m FROM {table}").fetchone()["m"]
+                            except Exception:
+                                mx = 0
+                            with self._connect() as conn:
+                                rows = conn.execute(f"SELECT * FROM {table} WHERE id > ?", (int(mx or 0),)).fetchall()
+                        else:
+                            with self._connect() as conn:
+                                rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+                            pg.execute(f"DELETE FROM {table}")
                         if rows:
                             cols = list(rows[0].keys())
                             ph = ",".join("?" * len(cols))
@@ -297,8 +308,6 @@ class BotDatabase:
             self.last_sync_at = int(time.time())
             self.sync_pending = False
             self.sync_error = ''
-        self.sync_error = ''
-        self._pg_ensured = False
 
     def _sync_loop(self) -> None:
         while True:
