@@ -237,6 +237,23 @@ class BotDatabase:
             "(service_name TEXT NOT NULL, range_code TEXT NOT NULL, "
             "PRIMARY KEY (service_name, range_code))"
         )
+        # Local e notun column thakle Supabase eo baniye nao, naile sync atke jay
+        for table in _SYNC_TABLES:
+            try:
+                with self._connect() as conn:
+                    local_cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+                pg_cols = {
+                    r["column_name"]
+                    for r in pg.execute(
+                        "SELECT column_name FROM information_schema.columns WHERE table_name=?",
+                        (table,),
+                    ).fetchall()
+                }
+                for col in local_cols:
+                    if col not in pg_cols:
+                        pg.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {col} TEXT")
+            except Exception as exc:
+                print(f"[sync] column check {table}: {exc}", flush=True)
 
     def _push_to_supabase(self) -> None:
         if not self._is_pg or not self._dirty_tables:
