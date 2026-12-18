@@ -103,7 +103,7 @@ _SYNC_TABLES = [
     "custom_user_rates", "withdraw_requests", "messages", "radar_hits",
 ]
 # Boro history table: full na pathiye shudhu notun row pathai, tai sync atke na
-_APPEND_TABLES = {"messages", "radar_hits", "user_logs", "seen_sms_ids"}
+_APPEND_TABLES = {"messages", "radar_hits", "user_logs"}  # seen_sms_ids e id column nai, full jabe
 
 
 class _LocalConn:
