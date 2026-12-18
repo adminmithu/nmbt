@@ -585,6 +585,12 @@ class TelegramBotHandler:
         try:
             resp = await self.client.post(url, json=payload, timeout=35.0)
             data = resp.json()
+            if data.get("error_code") == 429:
+                retry_after = int((data.get("parameters") or {}).get("retry_after") or 5)
+                logger.warning("Telegram 429, %ss wait kore abar pathacchi", retry_after)
+                await asyncio.sleep(min(retry_after + 1, 60))
+                resp = await self.client.post(url, json=payload, timeout=35.0)
+                data = resp.json()
             if not data.get("ok"):
                 desc = str(data.get("description") or "").lower()
                 if "message is not modified" in desc or "message can't be edited" in desc or "query is too old" in desc:
