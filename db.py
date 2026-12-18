@@ -204,9 +204,11 @@ class BotDatabase:
             with self._connect() as conn:
                 local_users = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
                 local_settings = conn.execute("SELECT COUNT(*) AS c FROM settings").fetchone()["c"]
-            if local_users or local_settings:
+            # settings e seed row thakei, tai shudhu user diye bujhi local khali kina
+            if local_users:
                 return
             with self._pg_connect() as pg:
+                self._ensure_pg_tables(pg)
                 for table in _SYNC_TABLES:
                     try:
                         rows = pg.execute(f"SELECT * FROM {table}").fetchall()
@@ -225,8 +227,16 @@ class BotDatabase:
             self._settings_cache.clear()
             self._enabled_services_cache = None
             self._enabled_ranges_cache = None
-        except Exception:
-            pass
+            print("[sync] Supabase theke restore complete", flush=True)
+        except Exception as exc:
+            print(f"[sync] restore failed: {exc}", flush=True)
+
+    def _ensure_pg_tables(self, pg: Any) -> None:
+        pg.execute(
+            "CREATE TABLE IF NOT EXISTS enabled_service_ranges "
+            "(service_name TEXT NOT NULL, range_code TEXT NOT NULL, "
+            "PRIMARY KEY (service_name, range_code))"
+        )
 
     def _push_to_supabase(self) -> None:
         if not self._is_pg or not self._dirty_tables:
@@ -234,24 +244,34 @@ class BotDatabase:
         tables = list(self._dirty_tables)
         self._dirty_tables.clear()
         self.sync_pending = True
+        failed: list[str] = []
         try:
             with self._pg_connect() as pg:
+                self._ensure_pg_tables(pg)
                 for table in tables:
-                    with self._connect() as conn:
-                        rows = conn.execute(f"SELECT * FROM {table}").fetchall()
-                    pg.execute(f"DELETE FROM {table}")
-                    if rows:
-                        cols = list(rows[0].keys())
-                        ph = ",".join("?" * len(cols))
-                        pg.executemany(
-                            f"INSERT INTO {table} ({','.join(cols)}) VALUES ({ph})",
-                            [tuple(r[c] for c in cols) for r in rows],
-                        )
+                    try:
+                        with self._connect() as conn:
+                            rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+                        pg.execute(f"DELETE FROM {table}")
+                        if rows:
+                            cols = list(rows[0].keys())
+                            ph = ",".join("?" * len(cols))
+                            pg.executemany(
+                                f"INSERT INTO {table} ({','.join(cols)}) VALUES ({ph})",
+                                [tuple(r[c] for c in cols) for r in rows],
+                            )
+                    except Exception as exc:
+                        print(f"[sync] {table} failed: {exc}", flush=True)
+                        failed.append(table)
+        except Exception as exc:
+            print(f"[sync] connect failed: {exc}", flush=True)
+            failed = tables
+        if failed:
+            self._dirty_tables.update(failed)
+            self.sync_pending = True
+        else:
             self.last_sync_at = int(time.time())
             self.sync_pending = False
-        except Exception:
-            self._dirty_tables.update(tables)
-            self.sync_pending = True
 
     def _sync_loop(self) -> None:
         while True:
