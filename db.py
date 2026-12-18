@@ -109,7 +109,7 @@ class BotDatabase:
                 self.database_url,
                 min_size=1,
                 max_size=5,
-                kwargs={"row_factory": _hybrid_row_factory, "autocommit": True},
+                kwargs={"row_factory": _hybrid_row_factory, "autocommit": True, "prepare_threshold": None},
             )
         else:
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
