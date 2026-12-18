@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -94,6 +95,53 @@ class _PgConnWrapper:
                 self._conn.execute(stmt_clean)
 
 
+_SYNC_TABLES = [
+    "numbers", "users", "settings", "user_number_history", "deliveries",
+    "mk_requests", "seen_sms_ids", "hidden_ranges", "hidden_services",
+    "enabled_services", "enabled_ranges", "user_logs", "dynamic_ranges",
+    "custom_user_rates", "withdraw_requests", "messages", "radar_hits",
+]
+
+
+class _LocalConn:
+    """Local SQLite connection that marks changed tables for Supabase sync."""
+
+    def __init__(self, conn: Any, owner: Any) -> None:
+        self._conn = conn
+        self._owner = owner
+
+    def __enter__(self) -> "_LocalConn":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            if exc_type is None:
+                self._conn.commit()
+            else:
+                self._conn.rollback()
+        finally:
+            self._conn.close()
+
+    def _mark(self, sql: str) -> None:
+        m = re.search(r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)\s+(\w+)", sql, re.IGNORECASE)
+        if m and m.group(1) in _SYNC_TABLES:
+            self._owner._dirty_tables.add(m.group(1))
+
+    def execute(self, sql: str, params: Any = ()) -> Any:
+        self._mark(sql)
+        return self._conn.execute(sql, params)
+
+    def executemany(self, sql: str, seq: Any) -> Any:
+        self._mark(sql)
+        return self._conn.executemany(sql, seq)
+
+    def executescript(self, sql: str) -> Any:
+        return self._conn.executescript(sql)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
 class BotDatabase:
     """Thread-safe SQLite / PostgreSQL wrapper for number pool, OTP routing, and live traffic."""
 
@@ -124,17 +172,95 @@ class BotDatabase:
         self._enabled_services_cache: tuple[float, set[str]] | None = None
         self._enabled_ranges_cache: tuple[float, set[str]] | None = None
         self._balance_cache: dict[int, tuple[float, float]] = {}
+        self._dirty_tables: set[str] = set()
         self._init_schema()
+        self._restore_from_supabase()
+        # Speed: shob setting/ON-OFF list start ei memory te load, click e DB trip lagbe na
+        try:
+            with self._connect() as conn:
+                _now = time.monotonic()
+                for _row in conn.execute("SELECT key, value FROM settings").fetchall():
+                    self._settings_cache[str(_row["key"])] = (_now, str(_row["value"]))
+            self.get_enabled_services()
+            self.get_enabled_ranges()
+            self.get_hidden_services()
+            self.get_hidden_ranges()
+            self.get_dynamic_ranges()
+        except Exception:
+            pass
+        if self._is_pg:
+            threading.Thread(target=self._sync_loop, daemon=True).start()
+
+    def _pg_connect(self) -> Any:
+        return _PgConnWrapper(self._pg_pool)
+
+    def _restore_from_supabase(self) -> None:
+        """Local khali thakle (restart) Supabase theke shob data namiye ano."""
+        if not self._is_pg:
+            return
+        try:
+            with self._connect() as conn:
+                local_users = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
+                local_settings = conn.execute("SELECT COUNT(*) AS c FROM settings").fetchone()["c"]
+            if local_users or local_settings:
+                return
+            with self._pg_connect() as pg:
+                for table in _SYNC_TABLES:
+                    try:
+                        rows = pg.execute(f"SELECT * FROM {table}").fetchall()
+                    except Exception:
+                        continue
+                    if not rows:
+                        continue
+                    cols = list(rows[0].keys())
+                    ph = ",".join("?" * len(cols))
+                    with self._connect() as conn:
+                        conn.executemany(
+                            f"INSERT OR IGNORE INTO {table} ({','.join(cols)}) VALUES ({ph})",
+                            [tuple(r[c] for c in cols) for r in rows],
+                        )
+            self._dirty_tables.clear()
+            self._settings_cache.clear()
+            self._enabled_services_cache = None
+            self._enabled_ranges_cache = None
+        except Exception:
+            pass
+
+    def _push_to_supabase(self) -> None:
+        if not self._is_pg or not self._dirty_tables:
+            return
+        tables = list(self._dirty_tables)
+        self._dirty_tables.clear()
+        try:
+            with self._pg_connect() as pg:
+                for table in tables:
+                    with self._connect() as conn:
+                        rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+                    pg.execute(f"DELETE FROM {table}")
+                    if rows:
+                        cols = list(rows[0].keys())
+                        ph = ",".join("?" * len(cols))
+                        pg.executemany(
+                            f"INSERT INTO {table} ({','.join(cols)}) VALUES ({ph})",
+                            [tuple(r[c] for c in cols) for r in rows],
+                        )
+        except Exception:
+            self._dirty_tables.update(tables)
+
+    def _sync_loop(self) -> None:
+        while True:
+            time.sleep(5)
+            self._push_to_supabase()
 
     def _connect(self) -> Any:
-        if self._is_pg:
-            return _PgConnWrapper(self._pg_pool)
+        # Speed: bot shobshomoy local SQLite e chole (instant click),
+        # Supabase background e sync hoy, restart e sekhan theke restore hoy.
         conn = sqlite3.connect(self.db_path, timeout=10.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA busy_timeout=5000")
-        return conn
+        return _LocalConn(conn, self)
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -287,6 +413,10 @@ class BotDatabase:
                     provider TEXT NOT NULL DEFAULT 'mk',
                     created_at INTEGER NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_messages_user_created
+                    ON messages(user_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_mk_requests_user
+                    ON mk_requests(user_id);
                 CREATE INDEX IF NOT EXISTS idx_radar_hits_created
                     ON radar_hits (created_at);
                 """
