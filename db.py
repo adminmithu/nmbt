@@ -413,15 +413,19 @@ class BotDatabase:
                     provider TEXT NOT NULL DEFAULT 'mk',
                     created_at INTEGER NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_messages_user_created
-                    ON messages(user_id, created_at);
-                CREATE INDEX IF NOT EXISTS idx_mk_requests_user
-                    ON mk_requests(user_id);
                 CREATE INDEX IF NOT EXISTS idx_radar_hits_created
                     ON radar_hits (created_at);
                 """
             )
             self._migrate_columns(conn)
+            for _idx in (
+                "CREATE INDEX IF NOT EXISTS idx_messages_user_created ON messages(user_id, created_at)",
+                "CREATE INDEX IF NOT EXISTS idx_mk_requests_user ON mk_requests(user_id)",
+            ):
+                try:
+                    conn.execute(_idx)
+                except Exception:
+                    pass
 
     def _migrate_columns(self, conn: Any) -> None:
         """Auto-add any missing columns to existing tables without losing data."""
