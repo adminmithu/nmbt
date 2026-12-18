@@ -1199,16 +1199,15 @@ class TelegramBotHandler:
             and service_name not in self.db.get_hidden_services()
         )
 
-    def _range_visible(self, range_code: str) -> bool:
+    def _range_visible(self, range_code: str, service_name: str | None = None) -> bool:
         return (
-            range_code in self.db.get_enabled_ranges()
+            range_code in self.db.get_enabled_ranges(service_name)
             and range_code not in self.db.get_hidden_ranges()
         )
 
     def _user_service_keyboard(self, dynamic_rows=None) -> dict[str, Any]:
         rows = dynamic_rows if dynamic_rows is not None else self.db.get_dynamic_ranges()
         enabled = self.db.get_enabled_services()
-        enabled_ranges = self.db.get_enabled_ranges()
         hidden_ranges = self.db.get_hidden_ranges()
         visible_svcs: set[str] = set()
         for svc in enabled:
@@ -1222,11 +1221,12 @@ class TelegramBotHandler:
                 include_stex=self._is_stex_enabled(),
                 include_voltx=self._is_voltx_enabled(),
             )
-            if any(c.range_code in enabled_ranges and c.range_code not in hidden_ranges for c in countries):
+            svc_ranges = self.db.get_enabled_ranges(svc)
+            if any(c.range_code in svc_ranges and c.range_code not in hidden_ranges for c in countries):
                 visible_svcs.add(svc)
                 continue
             if self._is_ivas_enabled() and any(
-                self._range_visible(f"IV:{r['range_name']}")
+                self._range_visible(f"IV:{r['range_name']}", svc)
                 for r in self.db.list_all_ranges_stock() if int(r.get("avail") or 0) > 0
             ):
                 visible_svcs.add(svc)
@@ -1246,7 +1246,7 @@ class TelegramBotHandler:
             ]
         return admin_hide_countries_keyboard(
             service_name,
-            self.db.get_enabled_ranges(),
+            self.db.get_enabled_ranges(service_name),
             self._service_visible(service_name),
             self.db.get_dynamic_ranges(),
             hidden_ranges=self.db.get_hidden_ranges(),
@@ -2178,7 +2178,7 @@ class TelegramBotHandler:
             svc = self._admin_hide_service.get(user_id) or "Facebook"
             if text in (f"OFF All ({svc})", f"Hide All ({svc})"):
                 codes = self._admin_country_codes(svc)
-                self.db.set_ranges_enabled(codes, False)
+                self.db.set_ranges_enabled(codes, False, svc)
                 await self.send_message(
                     chat_id,
                     f"🚫 All <b>{len(codes)}</b> countries for <b>{html.escape(svc)}</b> are now OFF (hidden).",
@@ -2187,7 +2187,7 @@ class TelegramBotHandler:
                 return
             if text in (f"ON All ({svc})", f"Show All ({svc})"):
                 codes = self._admin_country_codes(svc)
-                self.db.set_ranges_enabled(codes, True)
+                self.db.set_ranges_enabled(codes, True, svc)
                 await self.send_message(
                     chat_id,
                     f"✅ All <b>{len(codes)}</b> countries for <b>{html.escape(svc)}</b> are now ON.",
@@ -2209,7 +2209,7 @@ class TelegramBotHandler:
             m = _HIDE_BTN_PATTERN.match(text)
             if m:
                 code = m.group(1).strip()
-                now_on = self.db.toggle_enabled_range(code)
+                now_on = self.db.toggle_enabled_range(code, svc)
                 status = "ON ✅" if now_on else "OFF 🚫 (hidden)"
                 await self.send_message(
                     chat_id,
@@ -2235,7 +2235,7 @@ class TelegramBotHandler:
             inc_sx = self._is_stex_enabled()
             inc_vx = self._is_voltx_enabled()
             if text in get_all_services(dyn_rows) and self._service_visible(text):
-                enabled_ranges = self.db.get_enabled_ranges()
+                enabled_ranges = self.db.get_enabled_ranges(text)
                 hidden_ranges = self.db.get_hidden_ranges()
                 visible = [
                     c for c in get_countries_for_service(
@@ -2253,14 +2253,14 @@ class TelegramBotHandler:
                     ivas_stock = [
                         r for r in self.db.list_all_ranges_stock()
                         if int(r.get("avail") or 0) > 0
-                        and self._range_visible(f"IV:{r['range_name']}")
+                        and self._range_visible(f"IV:{r['range_name']}", text)
                     ]
                     if not visible and not ivas_stock:
                         await self.sync_ivas_numbers()
                         ivas_stock = [
                             r for r in self.db.list_all_ranges_stock()
                             if int(r.get("avail") or 0) > 0
-                            and self._range_visible(f"IV:{r['range_name']}")
+                            and self._range_visible(f"IV:{r['range_name']}", text)
                         ]
                 if not visible and not ivas_stock and text != "Instagram":
                     await self.send_message(
@@ -2375,7 +2375,7 @@ class TelegramBotHandler:
             if (
                 country_item
                 and self._service_visible(svc)
-                and self._range_visible(country_item.range_code)
+                and self._range_visible(country_item.range_code, svc)
             ):
                 self._user_state.pop(user_id, None)
                 self._user_number_count.pop(user_id, None)
@@ -2391,7 +2391,7 @@ class TelegramBotHandler:
             m_pool = _RANGE_BTN_PATTERN.match(text)
             if m_pool and self._is_ivas_enabled():
                 iv_range = m_pool.group(1).replace("🔸", "").strip()
-                if self._service_visible(svc) and self._range_visible(f"IV:{iv_range}"):
+                if self._service_visible(svc) and self._range_visible(f"IV:{iv_range}", svc):
                     self._user_state.pop(user_id, None)
                     self._user_number_count.pop(user_id, None)
                     await self._assign_and_reply(
@@ -2407,7 +2407,7 @@ class TelegramBotHandler:
                 chat_id,
                 "⚠️ That country is unavailable or hidden. Please choose from the buttons below:",
                 reply_markup=service_countries_keyboard(
-                    svc, self.db.get_enabled_ranges(), dynamic_rows=dyn_rows,
+                    svc, self.db.get_enabled_ranges(svc), dynamic_rows=dyn_rows,
                     include_mk=self._is_mk_enabled(),
                     include_miahsms=self._is_miahsms_enabled(),
                     include_stex=self._is_stex_enabled(),

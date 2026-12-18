@@ -98,7 +98,7 @@ class _PgConnWrapper:
 _SYNC_TABLES = [
     "numbers", "users", "settings", "user_number_history", "deliveries",
     "mk_requests", "seen_sms_ids", "hidden_ranges", "hidden_services",
-    "enabled_services", "enabled_ranges", "user_logs", "dynamic_ranges",
+    "enabled_services", "enabled_ranges", "enabled_service_ranges", "user_logs", "dynamic_ranges",
     "custom_user_rates", "withdraw_requests", "messages", "radar_hits",
 ]
 
@@ -346,6 +346,13 @@ class BotDatabase:
                     range_code TEXT PRIMARY KEY
                 );
 
+                -- Per-service country ON/OFF: Facebook er country shudhu Facebook ei
+                CREATE TABLE IF NOT EXISTS enabled_service_ranges (
+                    service_name TEXT NOT NULL,
+                    range_code TEXT NOT NULL,
+                    PRIMARY KEY (service_name, range_code)
+                );
+
                 CREATE TABLE IF NOT EXISTS user_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER NOT NULL,
@@ -473,6 +480,18 @@ class BotDatabase:
                 if col_name not in existing:
                     ddl_def = col_def
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {ddl_def}")
+
+        # Purono global ON country gula ekbar prottek ON service e copy
+        try:
+            _seeded = conn.execute("SELECT value FROM settings WHERE key='svc_ranges_seeded'").fetchone()
+            if not _seeded:
+                conn.execute(
+                    "INSERT OR IGNORE INTO enabled_service_ranges (service_name, range_code) "
+                    "SELECT s.service_name, r.range_code FROM enabled_services s CROSS JOIN enabled_ranges r"
+                )
+                conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES ('svc_ranges_seeded','done')")
+        except Exception:
+            pass
 
         # Seed initial starting balance (৳24.20 / $0.2420) once if not yet set
         init_bdt = os.getenv("INITIAL_EARNED_BDT", "24.20").strip()
@@ -1524,7 +1543,14 @@ class BotDatabase:
         self._enabled_services_cache = (now_m, out)
         return set(out)
 
-    def get_enabled_ranges(self) -> set[str]:
+    def get_enabled_ranges(self, service_name: str | None = None) -> set[str]:
+        if service_name:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT range_code FROM enabled_service_ranges WHERE service_name = ?",
+                    (service_name.strip(),),
+                ).fetchall()
+            return {str(r["range_code"]) for r in rows}
         now_m = time.monotonic()
         if self._enabled_ranges_cache and (now_m - self._enabled_ranges_cache[0]) < 600.0:
             return set(self._enabled_ranges_cache[1])
@@ -1552,27 +1578,58 @@ class BotDatabase:
             self._enabled_services_cache = None
             return True
 
-    def toggle_enabled_range(self, range_code: str) -> bool:
+    def toggle_enabled_range(self, range_code: str, service_name: str | None = None) -> bool:
         """Toggle admin ON/OFF for a country/range; return True if now ON."""
         code = range_code.strip()
         self._enabled_ranges_cache = None
         with self._connect() as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM enabled_ranges WHERE range_code = ?", (code,)
-            ).fetchone()
-            if exists:
-                conn.execute("DELETE FROM enabled_ranges WHERE range_code = ?", (code,))
-                return False
-            conn.execute("INSERT OR IGNORE INTO enabled_ranges (range_code) VALUES (?)", (code,))
+            if service_name:
+                svc = service_name.strip()
+                exists = conn.execute(
+                    "SELECT 1 FROM enabled_service_ranges WHERE service_name = ? AND range_code = ?",
+                    (svc, code),
+                ).fetchone()
+                if exists:
+                    conn.execute(
+                        "DELETE FROM enabled_service_ranges WHERE service_name = ? AND range_code = ?",
+                        (svc, code),
+                    )
+                    return False
+                conn.execute(
+                    "INSERT OR IGNORE INTO enabled_service_ranges (service_name, range_code) VALUES (?, ?)",
+                    (svc, code),
+                )
+                conn.execute("INSERT OR IGNORE INTO enabled_ranges (range_code) VALUES (?)", (code,))
+            else:
+                exists = conn.execute(
+                    "SELECT 1 FROM enabled_ranges WHERE range_code = ?", (code,)
+                ).fetchone()
+                if exists:
+                    conn.execute("DELETE FROM enabled_ranges WHERE range_code = ?", (code,))
+                    return False
+                conn.execute("INSERT OR IGNORE INTO enabled_ranges (range_code) VALUES (?)", (code,))
             conn.execute("DELETE FROM hidden_ranges WHERE range_code = ?", (code,))
             self._hidden_ranges_cache = None
             self._enabled_ranges_cache = None
             return True
 
-    def set_ranges_enabled(self, range_codes: list[str], enabled: bool) -> int:
+    def set_ranges_enabled(self, range_codes: list[str], enabled: bool, service_name: str | None = None) -> int:
         with self._connect() as conn:
             for code in range_codes:
-                if enabled:
+                if service_name:
+                    if enabled:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO enabled_service_ranges (service_name, range_code) VALUES (?, ?)",
+                            (service_name.strip(), code),
+                        )
+                        conn.execute("INSERT OR IGNORE INTO enabled_ranges (range_code) VALUES (?)", (code,))
+                        conn.execute("DELETE FROM hidden_ranges WHERE range_code = ?", (code,))
+                    else:
+                        conn.execute(
+                            "DELETE FROM enabled_service_ranges WHERE service_name = ? AND range_code = ?",
+                            (service_name.strip(), code),
+                        )
+                elif enabled:
                     conn.execute("INSERT OR IGNORE INTO enabled_ranges (range_code) VALUES (?)", (code,))
                     conn.execute("DELETE FROM hidden_ranges WHERE range_code = ?", (code,))
                 else:
