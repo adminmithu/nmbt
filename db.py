@@ -461,19 +461,11 @@ class BotDatabase:
             },
         }
         for table, cols in migrations.items():
-            if self._is_pg:
-                existing = {
-                    row["column_name"]
-                    for row in conn.execute(
-                        "SELECT column_name FROM information_schema.columns WHERE table_name = ?",
-                        (table,),
-                    ).fetchall()
-                }
-            else:
-                existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            # Bot local SQLite e chole, Supabase shudhu sync — tai local check
+            existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             for col_name, col_def in cols.items():
                 if col_name not in existing:
-                    ddl_def = _PgConnWrapper._translate_ddl(col_def) if self._is_pg else col_def
+                    ddl_def = col_def
                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {col_name} {ddl_def}")
 
         # Seed initial starting balance (৳24.20 / $0.2420) once if not yet set
@@ -2204,16 +2196,6 @@ class BotDatabase:
     ) -> int:
         now = int(time.time())
         with self._connect() as conn:
-            if self._is_pg:
-                row = conn.execute(
-                    """
-                    INSERT INTO withdraw_requests (user_id, full_name, username, method, amount_bdt, account, status, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
-                    RETURNING id
-                    """,
-                    (user_id, full_name, username, method, round(float(amount_bdt), 2), account, now),
-                ).fetchone()
-                return int(row[0])
             cur = conn.execute(
                 """
                 INSERT INTO withdraw_requests (user_id, full_name, username, method, amount_bdt, account, status, created_at)
