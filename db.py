@@ -107,8 +107,8 @@ class BotDatabase:
 
             self._pg_pool = ConnectionPool(
                 self.database_url,
-                min_size=2,
-                max_size=15,
+                min_size=1,
+                max_size=5,
                 kwargs={"row_factory": _hybrid_row_factory, "autocommit": True},
             )
         else:
@@ -121,6 +121,9 @@ class BotDatabase:
         self._hidden_services_cache: tuple[float, set[str]] | None = None
         self._dynamic_ranges_cache: tuple[float, list[dict[str, Any]]] | None = None
         self._custom_rates_cache: tuple[float, dict[str, float]] | None = None
+        self._enabled_services_cache: tuple[float, set[str]] | None = None
+        self._enabled_ranges_cache: tuple[float, set[str]] | None = None
+        self._balance_cache: dict[int, tuple[float, float]] = {}
         self._init_schema()
 
     def _connect(self) -> Any:
@@ -355,7 +358,7 @@ class BotDatabase:
         """Insert or update user; return True if this is a brand-new user."""
         now_m = time.monotonic()
         cached = self._user_seen_cache.get(user_id)
-        if cached and (now_m - cached[0]) < 120.0 and cached[1] == full_name and cached[2] == username:
+        if cached and (now_m - cached[0]) < 600.0 and cached[1] == full_name and cached[2] == username:
             return False
 
         now = int(time.time())
@@ -445,7 +448,7 @@ class BotDatabase:
     def get_setting(self, key: str, default: str = "") -> str:
         now_m = time.monotonic()
         cached = self._settings_cache.get(key)
-        if cached is not None and (now_m - cached[0]) < 120.0:
+        if cached is not None and (now_m - cached[0]) < 600.0:
             return cached[1]
         with self._connect() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
@@ -1312,7 +1315,7 @@ class BotDatabase:
 
     def get_hidden_ranges(self) -> set[str]:
         now_m = time.monotonic()
-        if self._hidden_ranges_cache and (now_m - self._hidden_ranges_cache[0]) < 120.0:
+        if self._hidden_ranges_cache and (now_m - self._hidden_ranges_cache[0]) < 600.0:
             return set(self._hidden_ranges_cache[1])
         with self._connect() as conn:
             rows = conn.execute("SELECT range_code FROM hidden_ranges").fetchall()
@@ -1323,6 +1326,7 @@ class BotDatabase:
     def toggle_hidden_range(self, range_code: str) -> bool:
         """Toggle range_code visibility; return True if now hidden, False if visible."""
         code = range_code.strip()
+        self._enabled_ranges_cache = None
         with self._connect() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM hidden_ranges WHERE range_code = ?",
@@ -1334,6 +1338,7 @@ class BotDatabase:
                 return False
             conn.execute("INSERT OR IGNORE INTO hidden_ranges (range_code) VALUES (?)", (code,))
             self._hidden_ranges_cache = None
+            self._enabled_ranges_cache = None
             return True
 
     def set_ranges_hidden(self, range_codes: list[str], hidden: bool) -> int:
@@ -1350,7 +1355,7 @@ class BotDatabase:
 
     def get_hidden_services(self) -> set[str]:
         now_m = time.monotonic()
-        if self._hidden_services_cache and (now_m - self._hidden_services_cache[0]) < 120.0:
+        if self._hidden_services_cache and (now_m - self._hidden_services_cache[0]) < 600.0:
             return set(self._hidden_services_cache[1])
         with self._connect() as conn:
             rows = conn.execute("SELECT service_name FROM hidden_services").fetchall()
@@ -1361,6 +1366,7 @@ class BotDatabase:
     def toggle_hidden_service(self, service_name: str) -> bool:
         """Toggle service visibility; return True if now hidden, False if visible."""
         svc = service_name.strip()
+        self._enabled_services_cache = None
         with self._connect() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM hidden_services WHERE service_name = ?",
@@ -1372,22 +1378,34 @@ class BotDatabase:
                 return False
             conn.execute("INSERT OR IGNORE INTO hidden_services (service_name) VALUES (?)", (svc,))
             self._hidden_services_cache = None
+            self._enabled_services_cache = None
             return True
 
     # -- Default-hide visibility (admin must turn ON) --------------------
     def get_enabled_services(self) -> set[str]:
+        now_m = time.monotonic()
+        if self._enabled_services_cache and (now_m - self._enabled_services_cache[0]) < 600.0:
+            return set(self._enabled_services_cache[1])
         with self._connect() as conn:
             rows = conn.execute("SELECT service_name FROM enabled_services").fetchall()
-        return {str(r["service_name"]) for r in rows}
+        out = {str(r["service_name"]) for r in rows}
+        self._enabled_services_cache = (now_m, out)
+        return set(out)
 
     def get_enabled_ranges(self) -> set[str]:
+        now_m = time.monotonic()
+        if self._enabled_ranges_cache and (now_m - self._enabled_ranges_cache[0]) < 600.0:
+            return set(self._enabled_ranges_cache[1])
         with self._connect() as conn:
             rows = conn.execute("SELECT range_code FROM enabled_ranges").fetchall()
-        return {str(r["range_code"]) for r in rows}
+        out = {str(r["range_code"]) for r in rows}
+        self._enabled_ranges_cache = (now_m, out)
+        return set(out)
 
     def toggle_enabled_service(self, service_name: str) -> bool:
         """Toggle admin ON/OFF for a service; return True if now ON."""
         svc = service_name.strip()
+        self._enabled_services_cache = None
         with self._connect() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM enabled_services WHERE service_name = ?", (svc,)
@@ -1399,11 +1417,13 @@ class BotDatabase:
             # Turning ON also clears any old Hide/Show hidden flag.
             conn.execute("DELETE FROM hidden_services WHERE service_name = ?", (svc,))
             self._hidden_services_cache = None
+            self._enabled_services_cache = None
             return True
 
     def toggle_enabled_range(self, range_code: str) -> bool:
         """Toggle admin ON/OFF for a country/range; return True if now ON."""
         code = range_code.strip()
+        self._enabled_ranges_cache = None
         with self._connect() as conn:
             exists = conn.execute(
                 "SELECT 1 FROM enabled_ranges WHERE range_code = ?", (code,)
@@ -1414,6 +1434,7 @@ class BotDatabase:
             conn.execute("INSERT OR IGNORE INTO enabled_ranges (range_code) VALUES (?)", (code,))
             conn.execute("DELETE FROM hidden_ranges WHERE range_code = ?", (code,))
             self._hidden_ranges_cache = None
+            self._enabled_ranges_cache = None
             return True
 
     def set_ranges_enabled(self, range_codes: list[str], enabled: bool) -> int:
@@ -1425,6 +1446,7 @@ class BotDatabase:
                 else:
                     conn.execute("DELETE FROM enabled_ranges WHERE range_code = ?", (code,))
             self._hidden_ranges_cache = None
+            self._enabled_ranges_cache = None
         return len(range_codes)
 
     def log_action(
@@ -1644,7 +1666,7 @@ class BotDatabase:
 
     def get_dynamic_ranges(self) -> list[dict[str, Any]]:
         now_m = time.monotonic()
-        if self._dynamic_ranges_cache and (now_m - self._dynamic_ranges_cache[0]) < 120.0:
+        if self._dynamic_ranges_cache and (now_m - self._dynamic_ranges_cache[0]) < 600.0:
             return list(self._dynamic_ranges_cache[1])
         with self._connect() as conn:
             rows = conn.execute(
@@ -1655,9 +1677,15 @@ class BotDatabase:
         return list(res)
 
     def get_user_balance(self, user_id: int) -> float:
+        now_m = time.monotonic()
+        cached = self._balance_cache.get(user_id)
+        if cached and (now_m - cached[0]) < 15.0:
+            return cached[1]
         with self._connect() as conn:
             row = conn.execute("SELECT balance_bdt FROM users WHERE user_id = ?", (user_id,)).fetchone()
-        return float(row["balance_bdt"]) if row and row["balance_bdt"] is not None else 0.0
+        val = float(row["balance_bdt"]) if row and row["balance_bdt"] is not None else 0.0
+        self._balance_cache[user_id] = (now_m, val)
+        return val
 
     def get_user_rate_multiplier(self, user_id: int) -> float:
         with self._connect() as conn:
@@ -1986,7 +2014,7 @@ class BotDatabase:
 
     def get_custom_user_rates(self) -> dict[str, float]:
         now_m = time.monotonic()
-        if self._custom_rates_cache and (now_m - self._custom_rates_cache[0]) < 120.0:
+        if self._custom_rates_cache and (now_m - self._custom_rates_cache[0]) < 600.0:
             return dict(self._custom_rates_cache[1])
         with self._connect() as conn:
             rows = conn.execute("SELECT range_code, rate_bdt FROM custom_user_rates").fetchall()
