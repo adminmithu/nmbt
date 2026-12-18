@@ -6945,11 +6945,18 @@ class TelegramBotHandler:
         stats = self.db.get_stats()
         maint = "ON" if self._is_maintenance() else "OFF"
         uptime_str = self._format_uptime(time.monotonic() - self._started_at)
+        if getattr(self.db, "sync_pending", False) or getattr(self.db, "_dirty_tables", None):
+            sync_str = "⏳ Syncing to Supabase..."
+        elif getattr(self.db, "last_sync_at", 0):
+            sync_str = "✅ Supabase Saved " + time.strftime("%I:%M:%S %p", time.localtime(self.db.last_sync_at))
+        else:
+            sync_str = "✅ Supabase Connected"
         await self.send_message(
             chat_id,
             (
                 "📊 <b>Bot Stats</b>\n"
                 f"• Live Uptime: <code>{uptime_str}</code>\n"
+                f"• {sync_str}\n"
                 f"• Maintenance: <b>{maint}</b>\n"
                 f"• Total Users: <b>{stats['total_users']}</b>\n"
                 f"• Total Numbers: <b>{stats['total_numbers']}</b>\n"

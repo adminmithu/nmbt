@@ -173,6 +173,8 @@ class BotDatabase:
         self._enabled_ranges_cache: tuple[float, set[str]] | None = None
         self._balance_cache: dict[int, tuple[float, float]] = {}
         self._dirty_tables: set[str] = set()
+        self.last_sync_at: int = 0
+        self.sync_pending: bool = False
         self._init_schema()
         self._restore_from_supabase()
         # Speed: shob setting/ON-OFF list start ei memory te load, click e DB trip lagbe na
@@ -231,6 +233,7 @@ class BotDatabase:
             return
         tables = list(self._dirty_tables)
         self._dirty_tables.clear()
+        self.sync_pending = True
         try:
             with self._pg_connect() as pg:
                 for table in tables:
@@ -244,8 +247,11 @@ class BotDatabase:
                             f"INSERT INTO {table} ({','.join(cols)}) VALUES ({ph})",
                             [tuple(r[c] for c in cols) for r in rows],
                         )
+            self.last_sync_at = int(time.time())
+            self.sync_pending = False
         except Exception:
             self._dirty_tables.update(tables)
+            self.sync_pending = True
 
     def _sync_loop(self) -> None:
         while True:
